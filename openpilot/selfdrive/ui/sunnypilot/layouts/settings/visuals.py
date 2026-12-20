@@ -67,7 +67,8 @@ class VisualsLayout(Widget):
       ),
       "LeadDepartAlert": (
         lambda: tr("Lead Departure Alert (Beta)"),
-        tr("A chime and on-screen alert will play when you are stopped, and the vehicle in front of you start moving." +
+        tr("Chime when the vehicle ahead moves while you are stopped. Also works during EyeSight HOLD on the 2024-25 Crosstrek." +
+           " It does not resume cruise or check that the road is clear." +
            "<br>Note: This chime is only designed as a notification. " +
            "It is the driver's responsibility to observe their environment and make decisions accordingly."),
         None,

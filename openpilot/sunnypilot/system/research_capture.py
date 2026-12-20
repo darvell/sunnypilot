@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 import csv
 import datetime
 import errno
@@ -40,8 +39,8 @@ SAFE_PARAM_KEYS = (
   "IsReleaseBranch",
   "IsReleaseSpBranch",
   "AlphaLongitudinalEnabled",
-  "ExperimentalMode",
   "DisableDriverMonitoring",
+  "ExperimentalMode",
   "Mads",
   "IsMetric",
 )

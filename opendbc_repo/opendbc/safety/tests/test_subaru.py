@@ -3,16 +3,20 @@ import enum
 import unittest
 import numpy as np
 
+from opendbc.can import CANPacker, CANParser
+from opendbc.car import Bus, structs
+from opendbc.car.lateral import get_max_angle_vm
 from opendbc.car.subaru.carcontroller import CarController
-from opendbc.car.subaru.values import SubaruSafetyFlags
+from opendbc.car.subaru.interface import CarInterface
+from opendbc.car.subaru.values import CAR, DBC, CarControllerParams, SubaruSafetyFlags
 from opendbc.car.structs import CarParams
 from opendbc.car.vehicle_model import VehicleModel
+from opendbc.sunnypilot.car.subaru import comfort
+from opendbc.sunnypilot.car.subaru.values_ext import SubaruSafetyFlagsSP
 from opendbc.safety.tests.libsafety import libsafety_py
 import opendbc.safety.tests.common as common
-from opendbc.safety.tests.common import CANPackerSafety, away_round, round_speed
+from opendbc.safety.tests.common import away_round, round_speed
 from functools import partial
-
-
 class SubaruMsg(enum.IntEnum):
   Brake_Status      = 0x13c
   Cruise_Buttons    = 0x146
@@ -30,6 +34,9 @@ class SubaruMsg(enum.IntEnum):
   ES_DashStatus     = 0x321
   ES_LKAS_State     = 0x322
   ES_Infotainment   = 0x323
+  ES_LKAS_Alert     = 0x3C4
+  Dashlights        = 0x390
+  Comfort_Control   = 0x6BB
   ES_HighBeamAssist = 0x22A
   ES_STATIC_1       = 0x325
   ES_STATIC_2       = 0x121
@@ -41,12 +48,15 @@ SUBARU_ALT_BUS  = 1
 SUBARU_CAM_BUS  = 2
 
 
-def lkas_tx_msgs(alt_bus, lkas_msg=SubaruMsg.ES_LKAS):
-  return [[lkas_msg,                    SUBARU_MAIN_BUS],
+def lkas_tx_msgs(alt_bus, lkas_msg=SubaruMsg.ES_LKAS, lkas_alert=False):
+  msgs = [[lkas_msg,                    SUBARU_MAIN_BUS],
           [SubaruMsg.ES_Distance,       alt_bus],
           [SubaruMsg.ES_DashStatus,     SUBARU_MAIN_BUS],
           [SubaruMsg.ES_LKAS_State,     SUBARU_MAIN_BUS],
           [SubaruMsg.ES_Infotainment,   SUBARU_MAIN_BUS]]
+  if lkas_alert:
+    msgs.append([SubaruMsg.ES_LKAS_Alert, SUBARU_MAIN_BUS])
+  return msgs
 
 
 def long_tx_msgs(alt_bus):
@@ -61,8 +71,10 @@ def gen2_long_additional_tx_msgs():
           [SubaruMsg.ES_STATIC_2, SUBARU_MAIN_BUS]]
 
 
-def fwd_blacklisted_addr(lkas_msg=SubaruMsg.ES_LKAS, stop_and_go=False):
+def fwd_blacklisted_addr(lkas_msg=SubaruMsg.ES_LKAS, stop_and_go=False, lkas_alert=False):
   camera_addrs = [lkas_msg, SubaruMsg.ES_DashStatus, SubaruMsg.ES_LKAS_State, SubaruMsg.ES_Infotainment]
+  if lkas_alert:
+    camera_addrs.append(SubaruMsg.ES_LKAS_Alert)
   blacklisted = {SUBARU_CAM_BUS: camera_addrs}
   if stop_and_go:
     blacklisted[SUBARU_MAIN_BUS] = [SubaruMsg.Throttle, SubaruMsg.Brake_Pedal]
@@ -70,7 +82,9 @@ def fwd_blacklisted_addr(lkas_msg=SubaruMsg.ES_LKAS, stop_and_go=False):
 
 
 class TestSubaruSafetyBase(common.CarSafetyTest):
-  FLAGS = 0
+  DBC = "subaru_global_2017_generated"
+  SAFETY_MODEL = CarParams.SafetyModel.subaru
+
   RELAY_MALFUNCTION_ADDRS = {SUBARU_MAIN_BUS: (SubaruMsg.ES_LKAS, SubaruMsg.ES_DashStatus, SubaruMsg.ES_LKAS_State,
                                                SubaruMsg.ES_Infotainment)}
   FWD_BLACKLISTED_ADDRS = fwd_blacklisted_addr()
@@ -81,21 +95,8 @@ class TestSubaruSafetyBase(common.CarSafetyTest):
   DRIVER_TORQUE_FACTOR = 50
 
   ALT_MAIN_BUS = SUBARU_MAIN_BUS
-  ALT_CAM_BUS = SUBARU_CAM_BUS
-
-  DEG_TO_CAN = 100
 
   INACTIVE_GAS = 1818
-
-  def setUp(self):
-    self.packer = CANPackerSafety("subaru_global_2017_generated")
-    self.safety = libsafety_py.libsafety
-    self.safety.set_safety_hooks(CarParams.SafetyModel.subaru, self.FLAGS)
-    self.safety.init_tests()
-
-  def _set_prev_torque(self, t):
-    self.safety.set_desired_torque_last(t)
-    self.safety.set_rt_torque_last(t)
 
   def _torque_driver_msg(self, torque):
     values = {"Steer_Torque_Sensor": torque}
@@ -118,19 +119,36 @@ class TestSubaruSafetyBase(common.CarSafetyTest):
     return self.packer.make_can_msg_safety("CruiseControl", self.ALT_MAIN_BUS, values)
 
   def _lkas_button_msg(self, lkas_pressed=False, lkas_hud=0):
-    values = {"LKAS_Dash_State": 2 if lkas_pressed else lkas_hud}
+    # The camera reports an LKAS button press as LKAS_Dash_State 1, the only value selfdrived maps to ButtonType.lkas.
+    values = {"LKAS_Dash_State": 1 if lkas_pressed else lkas_hud}
     return self.packer.make_can_msg_safety("ES_LKAS_State", SUBARU_CAM_BUS, values)
+
+  def _acc_state_msg(self, enable):
+    return self.packer.make_can_msg_safety("CruiseControl", self.ALT_MAIN_BUS, {"Cruise_On": enable})
 
   def test_enable_control_allowed_with_mads_button(self):
     for enable_mads in (True, False):
       with self.subTest("enable_mads", mads_enabled=enable_mads):
         for mads_button_press in range(4):
           with self.subTest("mads_button_press", button_state=mads_button_press):
+            self.setUp()
             self.safety.set_mads_params(enable_mads, False, False)
 
             self._rx(self._lkas_button_msg(False, mads_button_press))
-            self.assertEqual(enable_mads and mads_button_press in range(1, 4),
+            self.assertEqual(enable_mads and mads_button_press == 1,
                              self.safety.get_controls_allowed_lateral())
+
+  def test_mads_button_rearms_after_release(self):
+    # selfdrived toggles MADS on every press, so Panda must see a new rising edge for each one.
+    self.safety.set_mads_params(True, False, False)
+    for _ in range(3):
+      self._rx(self._lkas_button_msg(True))
+      self._rx(self._lkas_button_msg(False))
+      self.assertTrue(self.safety.get_controls_allowed_lateral())
+      self.safety.set_controls_allowed_lateral(False)
+    self._rx(self._lkas_button_msg(False, 2))
+    self._rx(self._lkas_button_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
 
 
 class TestSubaruStockLongitudinalSafetyBase(TestSubaruSafetyBase):
@@ -160,13 +178,19 @@ class TestSubaruTorqueSafetyBase(TestSubaruSafetyBase, common.DriverTorqueSteeri
 
 
 class TestSubaruGen1TorqueStockLongitudinalSafety(TestSubaruStockLongitudinalSafetyBase, TestSubaruTorqueSafetyBase):
-  FLAGS = 0
   TX_MSGS = lkas_tx_msgs(SUBARU_MAIN_BUS)
+
+
+class TestSubaruGen1TorqueStopAndGoSafety(TestSubaruGen1TorqueStockLongitudinalSafety):
+  _safety_param_sp = SubaruSafetyFlagsSP.STOP_AND_GO
+
+  TX_MSGS = lkas_tx_msgs(SUBARU_MAIN_BUS) + [[SubaruMsg.Throttle, SUBARU_CAM_BUS], [SubaruMsg.Brake_Pedal, SUBARU_CAM_BUS]]
+  RELAY_MALFUNCTION_ADDRS = {**TestSubaruSafetyBase.RELAY_MALFUNCTION_ADDRS, SUBARU_CAM_BUS: (SubaruMsg.Throttle, SubaruMsg.Brake_Pedal)}
+  FWD_BLACKLISTED_ADDRS = {**fwd_blacklisted_addr(), SUBARU_MAIN_BUS: [SubaruMsg.Throttle, SubaruMsg.Brake_Pedal]}
 
 
 class TestSubaruGen2TorqueSafetyBase(TestSubaruTorqueSafetyBase):
   ALT_MAIN_BUS = SUBARU_ALT_BUS
-  ALT_CAM_BUS = SUBARU_ALT_BUS
 
   MAX_RATE_UP = 35
   MAX_RATE_DOWN = 50
@@ -174,7 +198,8 @@ class TestSubaruGen2TorqueSafetyBase(TestSubaruTorqueSafetyBase):
 
 
 class TestSubaruGen2TorqueStockLongitudinalSafety(TestSubaruStockLongitudinalSafetyBase, TestSubaruGen2TorqueSafetyBase):
-  FLAGS = SubaruSafetyFlags.GEN2
+  SAFETY_PARAM = SubaruSafetyFlags.GEN2
+
   TX_MSGS = lkas_tx_msgs(SUBARU_ALT_BUS)
 
 
@@ -183,9 +208,6 @@ class TestSubaruAngleSafetyBase(TestSubaruSafetyBase, common.AngleSteeringSafety
   ACTIVE_STEER_ANGLE_MAX = 190
   DEG_TO_CAN = 100
 
-  ANGLE_RATE_BP = None
-  ANGLE_RATE_UP = None
-  ANGLE_RATE_DOWN = None
   LATERAL_FREQUENCY = 50
   cnt_angle_cmd = 0
 
@@ -289,7 +311,7 @@ class TestSubaruAngleSafetyBase(TestSubaruSafetyBase, common.AngleSteeringSafety
       self.assertFalse(self._tx(self._angle_cmd_msg((self.STEER_ANGLE_MAX + 1) * sign, False)))
 
 
-class SubaruDynamicLongitudinalSafetyMixin:
+class SubaruDynamicLongitudinalSafetyBase(TestSubaruAngleSafetyBase):
   GAS_BP = [0., 5., 30.]
   GAS_MAX = [3100., 3410., 4000.]
   RPM_MAX = [900., 1850., 3100.]
@@ -351,28 +373,320 @@ class SubaruDynamicLongitudinalSafetyMixin:
     self.assertFalse(self._tx(self._es_uds_msg(b'\x03\xaa\xaa' + b'\x00' * 5)))
 
 
-class TestSubaruGen1AngleStockLongitudinalSafety(TestSubaruStockLongitudinalSafetyBase, TestSubaruAngleSafetyBase):
-  FLAGS = SubaruSafetyFlags.LKAS_ANGLE
-  TX_MSGS = lkas_tx_msgs(SUBARU_MAIN_BUS, SubaruMsg.ES_LKAS_ANGLE)
+class SubaruAngleStockLongitudinalMadsBase(TestSubaruStockLongitudinalSafetyBase, TestSubaruAngleSafetyBase):
+  def _acc_state_msg(self, enable):
+    # Cruise main comes from the camera on angle-LKAS cars, matching CarState.cruiseState.available.
+    return self.packer.make_can_msg_safety("ES_DashStatus", SUBARU_CAM_BUS, {"Cruise_On": enable})
+
+  def test_lkas_button_can_reengage_after_heartbeat_disengagement(self):
+    self.safety.set_mads_params(True, False, False)
+
+    for press in range(1, 6):
+      with self.subTest(press=press):
+        self.assertTrue(self._rx(self._lkas_button_msg(lkas_hud=0)))
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self.assertTrue(self._rx(self._lkas_button_msg(lkas_hud=1)))
+        self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+        self.safety.set_heartbeat_engaged_mads(False)
+        for _ in range(3):
+          self.safety.mads_heartbeat_check()
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+        # An unchanged HUD state must not request lateral control again.
+        self.assertTrue(self._rx(self._lkas_button_msg(lkas_hud=1)))
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+  def test_legacy_cruise_main_bit_is_ignored(self):
+    self.safety.set_mads_params(True, False, False)
+    self._rx(self.packer.make_can_msg_safety("CruiseControl", self.ALT_MAIN_BUS, {"Cruise_On": 1}))
+    self.assertFalse(self.safety.get_acc_main_on())
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+  def test_cruise_main_from_camera_arms_and_exits_mads(self):
+    self.safety.set_mads_params(True, False, False)
+    self._rx(self._acc_state_msg(True))
+    self.assertTrue(self.safety.get_acc_main_on())
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self._rx(self._acc_state_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+
+class TestSubaruGen1AngleStockLongitudinalSafety(SubaruAngleStockLongitudinalMadsBase):
+  SAFETY_PARAM = SubaruSafetyFlags.LKAS_ANGLE
+  TX_MSGS = lkas_tx_msgs(SUBARU_MAIN_BUS, SubaruMsg.ES_LKAS_ANGLE, lkas_alert=True)
   RELAY_MALFUNCTION_ADDRS = {SUBARU_MAIN_BUS: (SubaruMsg.ES_LKAS_ANGLE, SubaruMsg.ES_DashStatus, SubaruMsg.ES_LKAS_State,
-                                               SubaruMsg.ES_Infotainment)}
-  FWD_BLACKLISTED_ADDRS = fwd_blacklisted_addr(SubaruMsg.ES_LKAS_ANGLE)
+                                               SubaruMsg.ES_Infotainment, SubaruMsg.ES_LKAS_Alert)}
+  FWD_BLACKLISTED_ADDRS = fwd_blacklisted_addr(SubaruMsg.ES_LKAS_ANGLE, lkas_alert=True)
 
 
-class TestSubaruGen2AngleStockLongitudinalSafety(TestSubaruStockLongitudinalSafetyBase, TestSubaruAngleSafetyBase):
+class TestSubaruGen2AngleStockLongitudinalSafety(SubaruAngleStockLongitudinalMadsBase):
   ALT_MAIN_BUS = SUBARU_ALT_BUS
   ALT_CAM_BUS = SUBARU_ALT_BUS
-  FLAGS = SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.LKAS_ANGLE
-  TX_MSGS = lkas_tx_msgs(SUBARU_ALT_BUS, SubaruMsg.ES_LKAS_ANGLE)
+  SAFETY_PARAM = SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.LKAS_ANGLE
+  TX_MSGS = lkas_tx_msgs(SUBARU_ALT_BUS, SubaruMsg.ES_LKAS_ANGLE, lkas_alert=True) + \
+            [[SubaruMsg.Comfort_Control, SUBARU_ALT_BUS], [SubaruMsg.Dashlights, SUBARU_ALT_BUS]]
+
+  # Our 2024 Crosstrek's steady-state Comfort_Control with the engine running, then the AVH on request.
+  AVH_IDLE = bytes.fromhex("dd03000100000e0a")
+
+  @staticmethod
+  def _with_checksum(addr, dat):
+    dat = bytearray(dat)
+    dat[0] = (addr % 256 + addr // 256 + sum(dat[1:])) & 0xFF
+    return libsafety_py.make_CANPacket(addr, SUBARU_ALT_BUS, bytes(dat))
+
+  def _avh_msg(self, request=2, byte7=0x0A, static=None):
+    dat = bytearray(self.AVH_IDLE)
+    dat[2] = request
+    dat[7] = byte7
+    if static is not None:
+      dat[3:7] = static
+    return self._with_checksum(SubaruMsg.Comfort_Control, dat)
+
+  def _stop_start_msg(self, pressed):
+    dat = bytearray(bytes.fromhex("9405994687960000"))
+    dat[6] = (dat[6] & ~0x40) | (0x40 if pressed else 0)
+    return self._with_checksum(SubaruMsg.Dashlights, dat)
+
+  def test_comfort_requests_refused_without_opt_in(self):
+    self.assertFalse(self._tx(self._avh_msg()))
+    self.assertFalse(self._tx(self._stop_start_msg(True)))
   RELAY_MALFUNCTION_ADDRS = {SUBARU_MAIN_BUS: (SubaruMsg.ES_LKAS_ANGLE, SubaruMsg.ES_DashStatus, SubaruMsg.ES_LKAS_State,
-                                               SubaruMsg.ES_Infotainment)}
-  FWD_BLACKLISTED_ADDRS = fwd_blacklisted_addr(SubaruMsg.ES_LKAS_ANGLE)
+                                               SubaruMsg.ES_Infotainment, SubaruMsg.ES_LKAS_Alert)}
+  FWD_BLACKLISTED_ADDRS = fwd_blacklisted_addr(SubaruMsg.ES_LKAS_ANGLE, lkas_alert=True)
+
+  def test_locked_resume_research_cannot_inject_pedals_or_starve_stock_forwarding(self):
+    self.safety.set_controls_allowed(True)
+    for bus in (SUBARU_ALT_BUS, SUBARU_CAM_BUS):
+      self.assertFalse(self._tx(self.packer.make_can_msg_safety("Throttle", bus, {"Throttle_Pedal": 5})))
+      self.assertFalse(self._tx(self.packer.make_can_msg_safety("Brake_Pedal", bus, {"Speed": 3})))
+    for address in (SubaruMsg.Throttle, SubaruMsg.Brake_Pedal):
+      self.assertEqual(self.safety.safety_fwd_hook(SUBARU_MAIN_BUS, address), SUBARU_CAM_BUS)
+
+  def test_controller_angle_stream_is_never_rejected(self):
+    # The camera's 0x124 is blocked, so every rejected replacement frame is a gap the EPS faults on.
+    # Drive the real controller through Panda safety across engagement edges, curves above the
+    # lateral-accel bound, speed changes that shrink the bound, and large target steps.
+    def bound(speed):
+      return get_max_angle_vm(speed, self.VM, CarControllerParams)
+
+    cases = (
+      # start speed, end speed, initial measured angle, desired angle, whether every engaged frame can request
+      (13.24, 13.24, 1.08 * bound(13.24), 0.97 * bound(13.24), True),  # engage in a curve above the controller's bound
+      (13.0, 13.5, bound(13.0), bound(13.0), True),                     # speed increase lowers the bound at the limit
+      (10.0, 14.0, bound(10.0), bound(10.0), True),                     # 4 m/s^2 (beyond this car) at the limit
+      (30.0, 30.0, 10.0, -5.0, True),                                   # highway target step
+      (3.0, 3.0, 0.0, 120.0, True),                                     # low-speed large target
+      (13.24, 13.24, 1.3 * bound(13.24), 0.0, False),                   # engaging beyond Panda's own bound
+      (27.0, 27.0, 0.0, 0.0, None),                                     # engaging while the driver turns the wheel
+    )
+    for start_speed, end_speed, measured, desired, always_requests in cases:
+      for sign in (-1, 1):
+        with self.subTest(start_speed=start_speed, end_speed=end_speed, measured=measured, desired=desired, sign=sign):
+          self.setUp()
+          cp = CarInterface.get_non_essential_params(CAR.SUBARU_CROSSTREK_2025)
+          ci = CarInterface(cp, CarInterface.get_non_essential_params_sp(cp, CAR.SUBARU_CROSSTREK_2025))
+          ci.update([])
+          angle = sign * measured
+          for _ in range(6):
+            self._rx(self._angle_meas_msg(angle))
+          angle_messages = requests = engaged_messages = 0
+          # The driver turns the wheel at 100 deg/s through each engagement, and Panda has the
+          # next Steering_2 sample before CarState does.
+          driver_turning = always_requests is None
+          for frame in range(200):
+            speed = float(np.interp(frame, [20, 120], [start_speed, end_speed]))
+            lat_active = frame not in (0, 100)
+            cc = structs.CarControl(enabled=lat_active, latActive=lat_active)
+            cc.actuators.steeringAngleDeg = sign * desired
+            ci.CS.out = structs.CarState(vEgo=speed, vEgoRaw=speed, steeringAngleDeg=angle)
+            ci.CS.out.cruiseState.available = ci.CS.out.cruiseState.enabled = lat_active
+            turning = driver_turning and (frame < 20 or 100 <= frame < 120)
+            self._rx(self._angle_meas_msg(angle + (1.0 if turning else 0.0)))
+            self._reset_speed_measurement(speed)
+            self.safety.set_controls_allowed(lat_active)
+            self.safety.set_timer(frame * 10000)
+            actuators, messages = ci.CC.update(cc.as_reader(), structs.CarControlSP(), ci.CS, frame * 10_000_000)
+            for addr, dat, bus in messages:
+              if addr == SubaruMsg.ES_LKAS_ANGLE:
+                request = bool(dat[1] & 0x10)
+                angle_messages += 1
+                engaged_messages += lat_active
+                requests += request
+                self.assertTrue(lat_active or not request)
+                self.assertTrue(self._tx(libsafety_py.make_CANPacket(addr, bus, dat)), f"frame {frame}")
+            # The EPS tracks the accepted command; with the request clear the command echoes the wheel.
+            angle = angle + 1.0 if turning else actuators.steeringAngleDeg
+          self.assertEqual(angle_messages, 100)
+          if always_requests is not None:
+            # Each engagement starts with one extra inactive frame.
+            self.assertEqual(requests, engaged_messages - 2 if always_requests else 0)
 
 
-class TestSubaruGen2AngleLongitudinalSafety(SubaruDynamicLongitudinalSafetyMixin, TestSubaruAngleSafetyBase):
+class TestCrosstrekContinuity(common.SafetyTestBase):
+  DBC = 'subaru_global_2017_generated'
+  SAFETY_MODEL = CarParams.SafetyModel.subaru
+  SAFETY_PARAM = SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.LKAS_ANGLE
+
+  def setUp(self):
+    super().setUp()
+    cp = CarInterface.get_non_essential_params(CAR.SUBARU_CROSSTREK_2025)
+    self.ci = CarInterface(cp, CarInterface.get_non_essential_params_sp(cp, cp.carFingerprint))
+    self.ci.update([])  # register parser signals
+    self.output_parser = CANParser(DBC[CAR.SUBARU_CROSSTREK_2025][Bus.pt], [('ES_LKAS_ANGLE', 50)], 0)
+    self.frame = 0
+    self.cc = structs.CarControl(enabled=True, latActive=True)
+    for _ in range(20):
+      self.step(0., 0.)
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertTrue(self.ci.CS.out.canValid)
+
+  def step(self, angle, target, torque=0, brake=False):
+    # Two 100 Hz control ticks per 50 Hz steering sample. Feed Panda the same
+    # CAN as the parser, including the real stock ACC rising edge to authorize it.
+    self.cc.actuators.steeringAngleDeg = target
+    requests = []
+    for _ in range(2):
+      f = self.frame
+      self.safety.set_timer(f * 10_000)
+      frames = [self.packer.make_can_msg('Throttle', 0, {}), self.packer.make_can_msg('Transmission', 0, {'Gear': 121})]
+      if f % 2 == 0:
+        frames.extend([
+          self.packer.make_can_msg('Steering_2', 0, {'Steering_Angle': angle}),
+          self.packer.make_can_msg('Steering_Torque', 0, {'Steer_Torque_Sensor': torque}),
+          self.packer.make_can_msg('Wheel_Speeds', 1, {wheel: 54 for wheel in ('FL', 'FR', 'RL', 'RR')}),
+          self.packer.make_can_msg('Brake_Status', 1, {'Brake': brake}),
+          self.packer.make_can_msg('Brake_Pedal', 0, {}),
+        ])
+      if f % 5 == 0:
+        frames.extend([self.packer.make_can_msg('ES_Status', 1, {'Cruise_Activated': f >= 10}),
+                       self.packer.make_can_msg('ES_Distance', 1, {}), self.packer.make_can_msg('ES_Brake', 1, {}),
+                       self.packer.make_can_msg('CruiseControl', 1, {})])
+      if f % 10 == 0:
+        frames.extend([self.packer.make_can_msg('ES_DashStatus', 2, {'Cruise_On': 1}),
+                       self.packer.make_can_msg('ES_LKAS_State', 2, {}), self.packer.make_can_msg('ES_STATIC_1', 2, {}),
+                       self.packer.make_can_msg('BodyInfo', 0, {}), self.packer.make_can_msg('Dashlights', 0, {})])
+      for addr, dat, bus in frames:
+        self.assertTrue(self._rx(libsafety_py.make_CANPacket(addr, bus, dat)), hex(addr))
+      t = (f + 1) * 10_000_000
+      cs, _ = self.ci.update([(t, frames)])
+      if f >= 40:
+        self.assertTrue(cs.canValid)
+      out, sends = self.ci.apply(self.cc.as_reader(), structs.CarControlSP(), t)
+      for addr, dat, bus in sends:
+        self.assertTrue(self._tx(libsafety_py.make_CANPacket(addr, bus, dat)), (f, hex(addr)))
+        if addr == SubaruMsg.ES_LKAS_ANGLE:
+          self.assertEqual(f % 2, 0)
+          self.assertIn(addr, self.output_parser.update([(t, [(addr, dat, bus)])]))
+          cmd = self.output_parser.vl['ES_LKAS_ANGLE']
+          self.output_angle = cmd['LKAS_Output']
+          requests.append(bool(cmd['LKAS_Request']))
+          self.assertAlmostEqual(self.output_angle, out.steeringAngleDeg, delta=.0051)
+          if not requests[-1]:
+            self.assertAlmostEqual(self.output_angle, cs.steeringAngleDeg, places=3)
+      self.frame += 1
+    self.assertEqual(len(requests), 1)
+    return requests[0]
+
+  def check_matched_ramp(self, sign):
+    angles = [sign * i * .06 for i in range(1, 41)]  # 3 deg/s
+    requests = [self.step(a, a) for a in angles]
+    self.assertAlmostEqual(self.ci.CS.out.steeringRateDeg, sign * 3., places=3)
+    self.assertEqual(sum(requests), 40)
+
+  def test_positive_ramp(self):
+    self.check_matched_ramp(1)
+
+  def test_negative_ramp(self):
+    self.check_matched_ramp(-1)
+
+  def test_delayed_tracking(self):
+    # Measured wheel follows commands four steering frames later (80 ms).
+    angles = [0.] * 4
+    requests = []
+    for i in range(1, 81):
+      requests.append(self.step(angles[-4], .12 * i))
+      angles.append(self.output_angle)
+    self.assertEqual(sum(requests), 80)
+    self.assertGreater(angles[-1], 8.)
+
+  def test_driver_turn_and_unwind(self):
+    self.assertTrue(self.step(0., 5.))
+    self.assertFalse(self.step(.06, 5., torque=110))
+    self.assertTrue(self.ci.CS.out.steeringPressed)
+    self.assertFalse(self.step(.12, 5.))  # releasing torque alone is not enough
+    self.assertFalse(self.step(.12, 5.))  # settle
+    self.assertFalse(self.step(.12, 5.))  # anchor
+    self.assertTrue(self.step(.12, 5.))
+    self.assertFalse(self.step(.18, 5., brake=True))
+
+  def test_target_reversal(self):
+    self.assertTrue(self.step(0., 5.))
+    self.assertFalse(self.step(.06, -5.))
+
+  def test_too_fast_even_in_command_direction(self):
+    for _ in range(5):
+      self.assertTrue(self.step(0., 5.))
+    self.assertFalse(self.step(1., 5.))  # 50 deg/s exceeds the VM step at 15 m/s
+
+  def test_loss_of_lateral_authority(self):
+    self.assertTrue(self.step(0., 5.))
+    self.cc.latActive = False
+    self.assertFalse(self.step(.06, 5.))
+    self.cc.latActive = True
+    self.assertFalse(self.step(.12, 5.))
+
+  def test_uncommanded_motion(self):
+    self.assertTrue(self.step(0., 5.))
+    self.assertFalse(self.step(-.06, 5.))
+    self.assertFalse(self.step(-.12, -.12))  # no re-entry while turning
+
+
+class TestSubaruGen2AngleComfortSafety(TestSubaruGen2AngleStockLongitudinalSafety):
+  _safety_param_sp = SubaruSafetyFlagsSP.AUTO_VEHICLE_HOLD | SubaruSafetyFlagsSP.STOP_START_OFF
+
+  def test_comfort_requests_refused_without_opt_in(self):
+    for sp in (SubaruSafetyFlagsSP.STOP_START_OFF, SubaruSafetyFlagsSP.AUTO_VEHICLE_HOLD):
+      self.safety.set_current_safety_param_sp(sp)
+      self.safety.set_safety_hooks(CarParams.SafetyModel.subaru, self.SAFETY_PARAM)
+      self.assertEqual(bool(sp & SubaruSafetyFlagsSP.AUTO_VEHICLE_HOLD), self._tx(self._avh_msg()))
+      self.assertEqual(bool(sp & SubaruSafetyFlagsSP.STOP_START_OFF), self._tx(self._stop_start_msg(True)))
+
+  def test_avh_only_carries_the_on_request(self):
+    for moving in (False, True):
+      self._reset_speed_measurement(10. if moving else 0.)
+      self.assertTrue(self._tx(self._avh_msg()))
+      self.assertTrue(self._tx(self._avh_msg(byte7=0x00)))  # NylonDiamond's 2024 Wilderness
+      for request in (0, 1, 3, 0xFF):
+        self.assertFalse(self._tx(self._avh_msg(request=request)))
+      self.assertFalse(self._tx(self._avh_msg(byte7=0x01)))
+      self.assertFalse(self._tx(self._avh_msg(static=bytes([0x01, 0x00, 0x01, 0x0E]))))
+
+  def test_stop_start_only_carries_a_press(self):
+    self.assertTrue(self._tx(self._stop_start_msg(True)))
+    self.assertFalse(self._tx(self._stop_start_msg(False)))
+
+  def test_controller_comfort_frames_are_accepted(self):
+    packer = CANPacker(DBC[CAR.SUBARU_CROSSTREK_2025][Bus.pt])
+    comfort_control: dict[str, float] = {"Signal1": 0, "Signal2": 1, "Signal3": 0, "Signal4": 0, "Signal5": 0x0E, "Signal6": 0x0A}
+    dashlights = {s: 0. for s in comfort.DASHLIGHTS_COPIED}
+    for counter in range(16):
+      for addr, dat, bus in (comfort.create_comfort_control(packer, counter, comfort_control),
+                             comfort.create_stop_start_press(packer, counter, dashlights)):
+        self.assertTrue(self._tx(libsafety_py.make_CANPacket(addr, bus, dat)), hex(addr))
+
+  def test_comfort_refused_on_other_configs(self):
+    for flags in (SubaruSafetyFlags.LKAS_ANGLE, SubaruSafetyFlags.GEN2, SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.LKAS_ANGLE | SubaruSafetyFlags.LONG):
+      self.safety.set_safety_hooks(CarParams.SafetyModel.subaru, flags)
+      self.assertFalse(self._tx(self._avh_msg()))
+      self.assertFalse(self._tx(self._stop_start_msg(True)))
+
+
+class TestSubaruGen2AngleLongitudinalSafety(SubaruDynamicLongitudinalSafetyBase):
   ALT_MAIN_BUS = SUBARU_ALT_BUS
   ALT_CAM_BUS = SUBARU_ALT_BUS
-  FLAGS = SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.LONG | SubaruSafetyFlags.LKAS_ANGLE
+  SAFETY_PARAM = SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.LONG | SubaruSafetyFlags.LKAS_ANGLE
   TX_MSGS = lkas_tx_msgs(SUBARU_ALT_BUS, SubaruMsg.ES_LKAS_ANGLE) + long_tx_msgs(SUBARU_ALT_BUS) + gen2_long_additional_tx_msgs()
   RELAY_MALFUNCTION_ADDRS = {
     SUBARU_MAIN_BUS: (SubaruMsg.ES_LKAS_ANGLE, SubaruMsg.ES_DashStatus, SubaruMsg.ES_LKAS_State, SubaruMsg.ES_Infotainment),
@@ -380,13 +694,12 @@ class TestSubaruGen2AngleLongitudinalSafety(SubaruDynamicLongitudinalSafetyMixin
   }
   FWD_BLACKLISTED_ADDRS = fwd_blacklisted_addr(SubaruMsg.ES_LKAS_ANGLE)
 
-  def _cruise_control_msg(self, main, engaged=False):
-    values = {"Cruise_On": main, "Cruise_Activated": engaged}
+  def _cruise_control_msg(self, main):
+    values = {"Gen3_Cruise_Off": not main}
     return self.packer.make_can_msg_safety("CruiseControl", SUBARU_ALT_BUS, values)
 
-  def _cruise_buttons_msg(self, main=False, _set=False, resume=False):
-    values = {"Main": main, "Set": _set, "Resume": resume}
-    return self.packer.make_can_msg_safety("Cruise_Buttons", SUBARU_ALT_BUS, values)
+  def _acc_state_msg(self, enable):
+    return self._cruise_control_msg(enable)
 
   # Stock EyeSight's cruise state is bypassed under openpilot longitudinal control.
   def test_disable_control_allowed_from_cruise(self):
@@ -398,26 +711,61 @@ class TestSubaruGen2AngleLongitudinalSafety(SubaruDynamicLongitudinalSafetyMixin
   def test_cruise_engaged_prev(self):
     pass
 
+  def test_alt_exp_before_safety_mode_keeps_mads(self):
+    # This research configuration has no camera button RX check. Verify the same
+    # initialization order with its cruise-main source, not an untrusted HUD frame.
+    self.safety.set_mads_params(True, False, False)
+    self._reset_safety_hooks()
+    self.assertTrue(self.safety.get_enable_mads())
+    self._rx(self._lkas_button_msg(True))
+    self._rx(self._lkas_button_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._rx(self._acc_state_msg(False))
+    self._rx(self._acc_state_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+
   # EyeSight is silent in alpha long, so its LKAS HUD button is unavailable.
   def test_enable_control_allowed_with_mads_button(self):
+    pass
+
+  def test_mads_button_rearms_after_release(self):
+    pass
+
+  def test_enable_control_allowed_with_mads_button_and_disable_with_main_cruise(self):
     pass
 
   def test_engage_with_brake_pressed(self):
     pass
 
-  def test_set_and_resume_buttons(self):
-    for button in ("set", "resume"):
-      self.safety.set_controls_allowed(False)
-      self._rx(self._cruise_control_msg(False))
-      self._rx(self._cruise_buttons_msg(_set=button == "set", resume=button == "resume"))
-      self._rx(self._cruise_buttons_msg())
-      self.assertFalse(self.safety.get_controls_allowed(), f"controls allowed on {button} with main off")
+  def test_broadcast_button_bits_do_not_enable(self):
+    self._rx(self._cruise_control_msg(True))
+    for values in ({"Main": 1}, {"Set": 1}, {"Resume": 1}, {}):
+      self._rx(self.packer.make_can_msg_safety("Cruise_Buttons", SUBARU_ALT_BUS, values))
+      self.assertFalse(self.safety.get_controls_allowed())
 
-      self._rx(self._cruise_control_msg(True))
-      self._rx(self._cruise_buttons_msg(_set=button == "set", resume=button == "resume"))
-      self.assertFalse(self.safety.get_controls_allowed(), f"controls allowed on {button} rising edge")
-      self._rx(self._cruise_buttons_msg())
-      self.assertTrue(self.safety.get_controls_allowed(), f"controls not allowed on {button} falling edge")
+  def test_main_switch_edge_enables(self):
+    # Initial main-on state is only a baseline and never auto-engages.
+    self._rx(self._cruise_control_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+    self._rx(self._cruise_control_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._rx(self._cruise_control_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_main_switch_edge_does_not_enable_with_brake(self):
+    self._rx(self._cruise_control_msg(True))
+    self._rx(self._cruise_control_msg(False))
+    self._rx(self._user_brake_msg(True))
+    self._rx(self._cruise_control_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_main_switch_edge_does_not_enable_with_gas(self):
+    self._rx(self._cruise_control_msg(True))
+    self._rx(self._cruise_control_msg(False))
+    self._rx(self._user_gas_msg(1))
+    self._rx(self._cruise_control_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed())
 
   def test_main_switch_off_disables(self):
     self._rx(self._cruise_control_msg(True))
@@ -425,11 +773,19 @@ class TestSubaruGen2AngleLongitudinalSafety(SubaruDynamicLongitudinalSafetyMixin
     self._rx(self._cruise_control_msg(False))
     self.assertFalse(self.safety.get_controls_allowed())
 
-  def test_ecm_cruise_disengage_disables(self):
-    self._rx(self._cruise_control_msg(True, engaged=True))
+  def test_captured_gen3_main_frames(self):
+    main_off = libsafety_py.make_CANPacket(SubaruMsg.CruiseControl, SUBARU_ALT_BUS,
+                                           bytes.fromhex("b30c001013008ab8"))
+    main_on = libsafety_py.make_CANPacket(SubaruMsg.CruiseControl, SUBARU_ALT_BUS,
+                                          bytes.fromhex("c30d00a054408ab6"))
+
     self.safety.set_controls_allowed(True)
-    self._rx(self._cruise_control_msg(True, engaged=False))
+    self.assertTrue(self._rx(main_off))
     self.assertFalse(self.safety.get_controls_allowed())
+
+    self.safety.set_controls_allowed(False)
+    self.assertTrue(self._rx(main_on))
+    self.assertTrue(self.safety.get_controls_allowed())
 
 
 if __name__ == "__main__":

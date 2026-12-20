@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+from opendbc.car import structs
 from openpilot.cereal import messaging, custom
 
 from openpilot.common.params import Params
@@ -15,6 +16,7 @@ from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 GREEN_LIGHT_X_THRESHOLD = 30
 LEAD_DEPART_DIST_THRESHOLD = 1.0
 TRIGGER_TIMER_THRESHOLD = 0.3
+HOLD_MAX_AGE_NS = 150_000_000  # three 20 Hz range periods
 
 
 class E2EStates:
@@ -23,8 +25,62 @@ class E2EStates:
   CONSUMED = 2
 
 
+class StockHoldAlert:
+  """One advisory per stop, using the factory lead range only while ACC is holding."""
+  def __init__(self):
+    self.notified = False
+    self.last_sample = 0
+    self.arm_start = 0
+    self.moving_since = 0
+    self.baseline = 0.
+
+  def update(self, sm: messaging.SubMaster, enabled: bool) -> bool:
+    cs, cc = sm['carState'], sm['carControl']
+    if not cs.standstill and cs.canValid:
+      self.notified = False
+    if (not enabled or not cc.enabled or cc.longActive or cc.cruiseControl.cancel or
+        not cs.canValid or not cs.standstill or not cs.cruiseState.standstill or not cs.cruiseState.enabled or
+        not cs.cruiseState.available or cs.cruiseState.nonAdaptive or cs.gearShifter != structs.CarState.GearShifter.drive or
+        cs.brakePressed or cs.gasPressed or cs.parkingBrake or cs.accFaulted or cs.stockAeb or cs.stockFcw):
+      self.last_sample = 0
+      return False
+
+    sp = sm['carStateSP']
+    t, gap = sp.stockHoldLeadMonoTime, sp.stockHoldLeadDistance
+    if not t or not 0 < gap < 4.99:
+      self.last_sample = 0
+      return False
+    # carStateSP is optional for the planner. Do not advance from a cached range,
+    # or let a fresh distance conceal a stale brake or cruise state.
+    services = ('carState', 'carStateSP', 'carControl', 'modelV2')
+    now = max(sm.logMonoTime[k] for k in services)
+    if not 0 <= now - t <= HOLD_MAX_AGE_NS or not all(sm.valid[k] and now - sm.logMonoTime[k] <= HOLD_MAX_AGE_NS for k in services):
+      self.last_sample = 0
+      return False
+    return self.observe(t, gap)
+
+  def observe(self, t: int, gap: float) -> bool:
+    if self.notified or t == self.last_sample:
+      return False
+    if not self.last_sample or not 0 < t - self.last_sample <= HOLD_MAX_AGE_NS:
+      self.arm_start, self.moving_since, self.baseline = t, 0, gap
+    self.last_sample = t
+    if t - self.arm_start < 1_000_000_000:
+      self.baseline = gap
+      return False
+    if gap - self.baseline <= LEAD_DEPART_DIST_THRESHOLD:
+      self.moving_since = 0
+      return False
+    self.moving_since = self.moving_since or t
+    if t - self.moving_since < TRIGGER_TIMER_THRESHOLD * 1e9:
+      return False
+    self.notified = True
+    return True
+
+
 class E2EAlertsHelper:
   def __init__(self):
+    self.stock_hold = StockHoldAlert()
     self._params = Params()
     self.frame = -1
     self.green_light_state = E2EStates.INACTIVE
@@ -163,6 +219,11 @@ class E2EAlertsHelper:
       self.allowed and self.lead_depart_armed,
       lead_depart_trigger
     )
+
+    # Stock ACC remains enabled during EyeSight HOLD. Do not open the generic
+    # green-light path or pass any departure hint to the longitudinal controller.
+    if self.stock_hold.update(sm, self.lead_depart_alert_enabled):
+      self.lead_depart_alert = True
 
     if self.green_light_alert or self.lead_depart_alert:
       events_sp.add(custom.OnroadEventSP.EventName.e2eChime)

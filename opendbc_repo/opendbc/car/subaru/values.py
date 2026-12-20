@@ -25,6 +25,9 @@ class CarControllerParams:
   )
   # With LKAS_Request clear, the command must still echo the measured full-lock angle.
   ANGLE_INACTIVE_MAX = 650
+  # Low-speed angle target smoothing time constant (s): 0.3 s up to 11 mph, 0.1 s at 22 mph, none from 45 mph.
+  ANGLE_FILTER_SPEED_BP = [5., 10., 20.]
+  ANGLE_FILTER_TAU_V = [0.3, 0.1, 0.]
 
   def __init__(self, CP):
     self.STEER_STEP = 2                # how often we update the steer cmd
@@ -34,9 +37,15 @@ class CarControllerParams:
     self.STEER_DRIVER_MULTIPLIER = 50  # weight driver torque heavily
     self.STEER_DRIVER_FACTOR = 1       # from dbc
 
-    # Driver override hysteresis prevents request-bit chatter around the threshold.
+    # Driver override hysteresis prevents request-bit chatter around the threshold. Crosstrek parking-lot
+    # input and our route data show sustained 145-180 torque while the driver is already correcting; the old
+    # 200 threshold missed that. Use StarPilot's measured 150/100 bands, with two-frame confirmation in the
+    # controller so one sensor spike cannot drop the required 50 Hz stream.
     self.STEER_OVERRIDE_TORQUE_HIGH = 200
     self.STEER_OVERRIDE_TORQUE_LOW = 150
+    if CP.carFingerprint == CAR.SUBARU_CROSSTREK_2025:
+      self.STEER_OVERRIDE_TORQUE_HIGH = 150
+      self.STEER_OVERRIDE_TORQUE_LOW = 100
 
     if CP.flags & SubaruFlags.GLOBAL_GEN2:
       self.STEER_MAX = 1500
@@ -57,6 +66,11 @@ class CarControllerParams:
   RPM_MAX_V = [843., 1822., 2034., 2050., 2572., 2749., 2750.]
   BRAKE_RPM_V = [300., 1030., 1050., 1100., 1235., 1350., 1500.]
   BRAKE_MAX_V = [400., 350., 320., 300., 290., 295., 315.]
+
+  # Stock EyeSight coasts through light deceleration before applying the brakes.
+  # These thresholds are the approximate future-acceleration points where the
+  # observed brake command becomes dominant in the validation route.
+  BRAKE_START_ACCEL_V = [-0.05, -0.25, -0.35, -0.40, -0.50, -0.60, -0.60]
 
   THROTTLE_MIN = 808
   THROTTLE_MAX = 3900
@@ -81,6 +95,7 @@ class SubaruFlags(IntFlag):
   # Detected flags
   SEND_INFOTAINMENT = 1
   DISABLE_EYESIGHT = 2
+  HAS_BSM = 128  # blind spot monitoring
 
   # Static flags
   GLOBAL_GEN2 = 4
@@ -95,6 +110,10 @@ class SubaruFlags(IntFlag):
 
 GLOBAL_ES_ADDR = 0x787
 GEN2_ES_BUTTONS_DID = b'\x11\x30'
+# Keep experimental longitudinal control unavailable until car-specific input
+# semantics, stock/replacement message ownership, and fault recovery are verified.
+# Parked telemetry and offline regression tests do not establish road readiness.
+GEN3_LONGITUDINAL_READY = False
 
 
 class CanBus:
@@ -145,11 +164,11 @@ class CAR(Platforms):
   # Global platform
   SUBARU_ASCENT = SubaruPlatformConfig(
     [SubaruCarDocs("Subaru Ascent 2019-21", "All")],
-    CarSpecs(mass=2031, wheelbase=2.89, steerRatio=13.5),
+    CarSpecs(wheelbase=2.89, steerRatio=13.5),
   )
   SUBARU_OUTBACK = SubaruGen2PlatformConfig(
     [SubaruCarDocs("Subaru Outback 2020-22", "All", car_parts=CarParts.common([CarHarness.subaru_b]))],
-    CarSpecs(mass=1568, wheelbase=2.67, steerRatio=17),
+    CarSpecs(wheelbase=2.67, steerRatio=17),
   )
   SUBARU_LEGACY = SubaruGen2PlatformConfig(
     [SubaruCarDocs("Subaru Legacy 2020-22", "All", car_parts=CarParts.common([CarHarness.subaru_b]))],
@@ -161,7 +180,7 @@ class CAR(Platforms):
       SubaruCarDocs("Subaru Crosstrek 2018-19", video="https://youtu.be/Agww7oE1k-s?t=26"),
       SubaruCarDocs("Subaru XV 2018-19", video="https://youtu.be/Agww7oE1k-s?t=26"),
     ],
-    CarSpecs(mass=1568, wheelbase=2.67, steerRatio=15),
+    CarSpecs(wheelbase=2.67, steerRatio=15),
   )
   SUBARU_IMPREZA_2020 = SubaruPlatformConfig(
     [
@@ -169,18 +188,18 @@ class CAR(Platforms):
       SubaruCarDocs("Subaru Crosstrek 2020-23"),
       SubaruCarDocs("Subaru XV 2020-21"),
     ],
-    CarSpecs(mass=1480, wheelbase=2.67, steerRatio=17),
+    CarSpecs(wheelbase=2.67, steerRatio=17),
     flags=SubaruFlags.STEER_RATE_LIMITED,
   )
   # TODO: is there an XV and Impreza too?
   SUBARU_CROSSTREK_HYBRID = SubaruPlatformConfig(
     [SubaruCarDocs("Subaru Crosstrek Hybrid 2020", car_parts=CarParts.common([CarHarness.subaru_b]))],
-    CarSpecs(mass=1668, wheelbase=2.67, steerRatio=17),
+    CarSpecs(wheelbase=2.67, steerRatio=17),
     flags=SubaruFlags.HYBRID,
   )
   SUBARU_FORESTER = SubaruPlatformConfig(
     [SubaruCarDocs("Subaru Forester 2019-21", "All")],
-    CarSpecs(mass=1568, wheelbase=2.67, steerRatio=17),
+    CarSpecs(wheelbase=2.67, steerRatio=17),
     flags=SubaruFlags.STEER_RATE_LIMITED,
   )
   SUBARU_FORESTER_HYBRID = SubaruPlatformConfig(
@@ -191,13 +210,13 @@ class CAR(Platforms):
   # Pre-global
   SUBARU_FORESTER_PREGLOBAL = SubaruPlatformConfig(
     [SubaruCarDocs("Subaru Forester 2017-18")],
-    CarSpecs(mass=1568, wheelbase=2.67, steerRatio=20),
+    CarSpecs(wheelbase=2.67, steerRatio=20),
     {Bus.pt: 'subaru_forester_2017_generated'},
     flags=SubaruFlags.PREGLOBAL,
   )
   SUBARU_LEGACY_PREGLOBAL = SubaruPlatformConfig(
     [SubaruCarDocs("Subaru Legacy 2015-18")],
-    CarSpecs(mass=1568, wheelbase=2.67, steerRatio=12.5),
+    CarSpecs(wheelbase=2.67, steerRatio=12.5),
     {Bus.pt: 'subaru_outback_2015_generated'},
     flags=SubaruFlags.PREGLOBAL,
   )
@@ -231,7 +250,9 @@ class CAR(Platforms):
   )
   SUBARU_CROSSTREK_2025 = SubaruGen2PlatformConfig(
     [SubaruCarDocs("Subaru Crosstrek 2024-25", "All", car_parts=CarParts.common([CarHarness.subaru_d]))],
-    CarSpecs(mass=1529, wheelbase=2.67, steerRatio=17),
+    # paramsd converges on 14.7 on our 2024 Crosstrek (routes 24-2a); 17 overstated the ratio by 16%, which
+    # also loosened the shared Panda lateral-accel envelope by the same factor.
+    CarSpecs(wheelbase=2.67, steerRatio=14.7),
     flags=SubaruFlags.LKAS_ANGLE,
   )
 

@@ -1,18 +1,25 @@
+import math
+
 import numpy as np
 from opendbc.can import CANPacker
-from opendbc.car import Bus, make_tester_present_msg
-from opendbc.car.lateral import apply_center_deadzone, apply_driver_steer_torque_limits, apply_steer_angle_limits_vm, common_fault_avoidance
+from opendbc.car import DT_CTRL, Bus, make_tester_present_msg, rate_limit
+from opendbc.car.common.filter_simple import FirstOrderFilter
+from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_steer_angle_limits_vm, common_fault_avoidance, \
+                                get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.subaru import subarucan
 from opendbc.car.subaru.values import CAR, DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
 from opendbc.car.vehicle_model import VehicleModel
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 
+from opendbc.sunnypilot.car.subaru.comfort import ComfortCarController
 from opendbc.sunnypilot.car.subaru.stop_and_go import SnGCarController
 
 # FIXME: These limits aren't exact. The real limit is more than likely over a larger time period and
 # involves the total steering angle change rather than rate, but these limits work well for now
 MAX_STEER_RATE = 25  # deg/s
 MAX_STEER_RATE_FRAMES = 7  # tx control frames needed before torque can be cut
+ANGLE_REENGAGE_MAX_STEER_RATE = 2.0  # deg/s; do not re-take the wheel while the driver is still turning
 
 
 def get_safety_CP():
@@ -21,13 +28,18 @@ def get_safety_CP():
   return CarInterface.get_non_essential_params(CAR.SUBARU_CROSSTREK_2025)
 
 
-class CarController(CarControllerBase, SnGCarController):
+class CarController(CarControllerBase, SnGCarController, ComfortCarController):
   def __init__(self, dbc_names, CP, CP_SP):
     CarControllerBase.__init__(self, dbc_names, CP, CP_SP)
     SnGCarController.__init__(self, CP, CP_SP)
+    ComfortCarController.__init__(self, CP, CP_SP)
     self.apply_torque_last = 0
     self.apply_angle_last = 0.0
     self.driver_override = False
+    self.angle_override_confirm_frames = 0
+    self.angle_handoff_active = False
+    self.lat_eligible_last = False
+    self.angle_requested_last = False
 
     self.cruise_button_prev = 0
     self.steer_rate_counter = 0
@@ -36,37 +48,139 @@ class CarController(CarControllerBase, SnGCarController):
     self.packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
 
     if CP.flags & SubaruFlags.LKAS_ANGLE:
-      self.VM = VehicleModel(CP)
+      # Limit with the same fixed vehicle model Panda safety uses, not learned or per-car params.
+      self.VM = VehicleModel(get_safety_CP())
+      self.angle_filter = FirstOrderFilter(0.0, CarControllerParams.ANGLE_FILTER_TAU_V[0], DT_CTRL)
+
+  def update_angle_filter(self, CC, CS):
+    # The wheel hunts at low speed (coarse angle sensing/EPS actuation). A low pass filter on the
+    # target smooths that without the hold-then-jump a center deadzone produces. Runs every control
+    # frame, including frames that send no steering message. From commaai/opendbc#3795.
+    if CC.latActive:
+      self.angle_filter.update_alpha(float(np.interp(CS.out.vEgo, CarControllerParams.ANGLE_FILTER_SPEED_BP,
+                                                     CarControllerParams.ANGLE_FILTER_TAU_V)))
+      self.angle_filter.update(CC.actuators.steeringAngleDeg)
+    else:
+      self.angle_filter.x = CC.actuators.steeringAngleDeg
+
+  def panda_allows_lateral(self, CC, CS) -> bool:
+    # The camera's 0x124 is blocked, so a request Panda rejects is a gap the EPS faults on. carControl is
+    # one frame behind CAN, while Panda revokes on the same frame it receives, so mirror Panda's immediate
+    # revocations from this frame's CarState before asserting LKAS_Request.
+    if not CC.latActive or not CS.out.cruiseState.available:
+      return False
+
+    braking = CS.out.brakePressed
+    selfdrive_allowed = CC.enabled and not braking and (self.CP.openpilotLongitudinalControl or CS.out.cruiseState.enabled)
+    if selfdrive_allowed:
+      return True
+
+    # MADS lateral-only control: Panda arms it from the same camera cruise-main and LKAS-button edges
+    # selfdrived uses, and only keeps it through braking when neither brake mode is selected.
+    alt_exp = self.CP.alternativeExperience
+    if not alt_exp & ALTERNATIVE_EXPERIENCE.ENABLE_MADS:
+      return False
+    brake_modes = ALTERNATIVE_EXPERIENCE.MADS_DISENGAGE_LATERAL_ON_BRAKE | ALTERNATIVE_EXPERIENCE.MADS_PAUSE_LATERAL_ON_BRAKE
+    return not (braking and alt_exp & brake_modes)
+
+  def _angle_step_limit(self, speed: float) -> float:
+    return min(get_max_angle_delta_vm(max(speed, 1.), self.VM, self.p), self.p.ANGLE_LIMITS.MAX_ANGLE_RATE)
+
+  def _tracking_angle(self, CC, CS) -> bool:
+    # Wheel motion alone isn't driver input: the EPS also moves the wheel. Never
+    # use this exception to start/restart steering or to override a driver press.
+    if (not self.angle_requested_last or CS.out.steeringPressed or not CS.out.canValid or
+        CS.out.steerFaultTemporary or CS.out.steerFaultPermanent):
+      return False
+
+    angle = CS.out.steeringAngleDeg
+    rate = CS.out.steeringRateDeg
+    prior_error = self.apply_angle_last - angle
+    target_error = CC.actuators.steeringAngleDeg - angle
+    if not math.isfinite(target_error) or not math.isfinite(prior_error):
+      return False
+    # Compare in Steering_2 / LKAS_Output units (0.01 deg). The low-speed filter
+    # can lag a wheel already at the target; only allow that within one legal step.
+    toward_command = round(prior_error * 100) * rate >= 0 and round(target_error * 100) * rate >= 0
+    at_target = round(target_error * 100) == 0
+    if not (toward_command or at_target):
+      return False
+    step = self._angle_step_limit(CS.out.vEgoRaw)
+    return abs(rate) * DT_CTRL * self.p.STEER_STEP <= step and (toward_command or abs(prior_error) <= step)
+
+  def _angle_manual_handoff(self, CC, CS, lat_eligible: bool) -> bool:
+    """Keep LKAS inactive while the driver is taking the wheel or still unwinding the turn."""
+    if not lat_eligible:
+      self.angle_handoff_active = False
+      return False
+
+    steering_rate = abs(getattr(CS.out, "steeringRateDeg", 0.0))
+    if self.driver_override:
+      self.angle_handoff_active = True
+      return True
+    if self.angle_handoff_active:
+      if steering_rate > ANGLE_REENGAGE_MAX_STEER_RATE:
+        return True
+      # Keep one explicit inactive frame after the wheel settles, anchoring Panda before re-entry.
+      self.angle_handoff_active = False
+      return True
+    if steering_rate > ANGLE_REENGAGE_MAX_STEER_RATE and not self._tracking_angle(CC, CS):
+      self.angle_handoff_active = True
+      return True
+    return False
 
   def lateral_angle(self, CC, CS):
     abs_torque = abs(CS.out.steeringTorque)
-    if abs_torque > self.p.STEER_OVERRIDE_TORQUE_HIGH:
-      self.driver_override = True
-    elif abs_torque < self.p.STEER_OVERRIDE_TORQUE_LOW:
-      self.driver_override = False
+    if self.driver_override:
+      if abs_torque < self.p.STEER_OVERRIDE_TORQUE_LOW:
+        self.driver_override = False
+    elif abs_torque > self.p.STEER_OVERRIDE_TORQUE_HIGH:
+      self.angle_override_confirm_frames += 1
+      if self.angle_override_confirm_frames >= 2:
+        self.driver_override = True
+        self.angle_override_confirm_frames = 0
+    else:
+      self.angle_override_confirm_frames = 0
 
-    # Subaru angle LKAS cannot accept MADS-only requests while selfdrive is disabled.
-    # Panda rejects those requests, which creates a gap in the required 50 Hz angle stream
-    # and causes the EPS to latch a permanent fault.
-    lat_active = CC.enabled and CC.latActive and not self.driver_override
+    lat_eligible = self.panda_allows_lateral(CC, CS)
+    manual_handoff = self._angle_manual_handoff(CC, CS, lat_eligible)
+    lat_active = lat_eligible and not self.driver_override and not manual_handoff
     # Do not keep LKAS_Request asserted while the wheel is already beyond the
     # active-angle ceiling. The EPS can latch a permanent fault even when the
     # requested angle itself is clamped to the ceiling.
     if lat_active and abs(CS.out.steeringAngleDeg) >= self.p.ACTIVE_ANGLE_MAX:
       lat_active = False
 
+    # Before Panda allows control it anchors its jerk check to its newest angle sample, which can be newer
+    # than CarState when the wheel is moving. Once allowed, an inactive frame anchors it to our echo instead,
+    # so send one more inactive frame before requesting (commaai/opendbc#2864). Without it, engaging while the
+    # wheel moves gets every frame rejected until the EPS faults (cd6dab3f3a4ab8d8/0000009b--b0f8c79194/4).
+    # A steady grip may not trigger rate or override limits. Wait for release on every
+    # transition into steering, including a grip that begins during the anchor frame.
+    lat_eligible = lat_active and (self.angle_requested_last or not CS.out.steeringPressed)
+    lat_active = lat_eligible and self.lat_eligible_last
+    self.lat_eligible_last = lat_eligible
+
     if lat_active:
-      apply_angle = CC.actuators.steeringAngleDeg
-      # Suppress low-speed hunting caused by coarse angle sensing/EPS actuation.
-      if CS.out.vEgoRaw < 10.0:
-        deadzone = np.interp(CS.out.vEgoRaw, [2.0, 10.0], [6.0, 3.0])
-        apply_angle = self.apply_angle_last + apply_center_deadzone(apply_angle - self.apply_angle_last, deadzone)
-      apply_angle = apply_steer_angle_limits_vm(apply_angle, self.apply_angle_last, CS.out.vEgoRaw,
+      apply_angle = apply_steer_angle_limits_vm(self.angle_filter.x, self.apply_angle_last, CS.out.vEgoRaw,
                                                 CS.out.steeringAngleDeg, True, self.p, self.VM)
-    else:
+      # When the previous angle is outside the lateral-accel bound (engaging in a curve, or speed rising and
+      # shrinking the bound), the clip above can move further than the jerk limit allows. Panda rejects that
+      # frame and the EPS faults on the gap in the 50 Hz stream, so walk back at the jerk limit instead.
+      # Panda's accel bound uses speed - 1 m/s, which leaves room for this recovery. From commaai/opendbc#3795.
+      max_angle_delta = self._angle_step_limit(CS.out.vEgoRaw)
+      apply_angle = rate_limit(apply_angle, self.apply_angle_last, -max_angle_delta, max_angle_delta)
+      # Panda bounds lateral accel at (wheel speed - 1 m/s). If even the jerk-limited command is beyond that,
+      # no active frame can be accepted (e.g. engaging in a curve well past 3.6 m/s^2). Hold the request off and
+      # keep the stream valid rather than send a frame Panda would drop.
+      if abs(apply_angle) > get_max_angle_vm(max(CS.out.vEgoRaw - 1., 1.), self.VM, self.p):
+        lat_active = False
+
+    if not lat_active:
       # LKAS_Request is clear, but the EPS still expects the angle field to track the wheel through full lock.
       apply_angle = float(np.clip(CS.out.steeringAngleDeg, -self.p.ANGLE_INACTIVE_MAX, self.p.ANGLE_INACTIVE_MAX))
 
+    self.angle_requested_last = lat_active
     self.apply_angle_last = apply_angle
     return subarucan.create_steering_control_angle(self.packer, apply_angle, lat_active)
 
@@ -91,19 +205,36 @@ class CarController(CarControllerBase, SnGCarController):
 
   @staticmethod
   def longitudinal_commands(accel, v_ego):
+    throttle_base = np.interp(v_ego, CarControllerParams.LONG_SPEED_BP, CarControllerParams.THROTTLE_BASE_V)
+    rpm_base = np.interp(v_ego, CarControllerParams.LONG_SPEED_BP, CarControllerParams.RPM_BASE_V)
+
     if accel >= 0.:
-      throttle_base = np.interp(v_ego, CarControllerParams.LONG_SPEED_BP, CarControllerParams.THROTTLE_BASE_V)
       throttle_max = np.interp(v_ego, CarControllerParams.LONG_SPEED_BP, CarControllerParams.THROTTLE_MAX_V)
-      rpm_base = np.interp(v_ego, CarControllerParams.LONG_SPEED_BP, CarControllerParams.RPM_BASE_V)
       rpm_max = np.interp(v_ego, CarControllerParams.LONG_SPEED_BP, CarControllerParams.RPM_MAX_V)
       throttle = np.interp(accel, [0., 2.], [throttle_base, throttle_max])
       rpm = np.interp(accel, [0., 2.], [rpm_base, rpm_max])
       brake = 0.
     else:
-      max_brake = np.interp(v_ego, CarControllerParams.LONG_SPEED_BP, CarControllerParams.BRAKE_MAX_V)
-      throttle = CarControllerParams.THROTTLE_ENGINE_BRAKE
-      rpm = np.interp(v_ego, CarControllerParams.LONG_SPEED_BP, CarControllerParams.BRAKE_RPM_V)
-      brake = np.interp(accel, [-3.5, 0.], [max_brake, 0.])
+      brake_start_accel = np.interp(v_ego, CarControllerParams.LONG_SPEED_BP, CarControllerParams.BRAKE_START_ACCEL_V)
+      brake_rpm = np.interp(v_ego, CarControllerParams.LONG_SPEED_BP, CarControllerParams.BRAKE_RPM_V)
+
+      if accel > brake_start_accel:
+        # Stock EyeSight does not jump straight from cruising torque to engine braking.
+        # It first unwinds toward the inactive 1818 command, then reaches 808 at
+        # the point where hydraulic braking begins.
+        coast_midpoint = brake_start_accel / 2.
+        if accel < coast_midpoint:
+          throttle = np.interp(accel, [brake_start_accel, coast_midpoint],
+                               [CarControllerParams.THROTTLE_ENGINE_BRAKE, CarControllerParams.THROTTLE_INACTIVE])
+        else:
+          throttle = np.interp(accel, [coast_midpoint, 0.], [CarControllerParams.THROTTLE_INACTIVE, throttle_base])
+        rpm = np.interp(accel, [brake_start_accel, 0.], [brake_rpm, rpm_base])
+        brake = 0.
+      else:
+        max_brake = np.interp(v_ego, CarControllerParams.LONG_SPEED_BP, CarControllerParams.BRAKE_MAX_V)
+        throttle = CarControllerParams.THROTTLE_ENGINE_BRAKE
+        rpm = brake_rpm
+        brake = np.interp(accel, [-3.5, brake_start_accel], [max_brake, 0.])
 
     return int(round(throttle)), int(round(rpm)), int(round(brake))
 
@@ -115,6 +246,9 @@ class CarController(CarControllerBase, SnGCarController):
     can_sends = []
 
     # *** steering ***
+    if self.CP.flags & SubaruFlags.LKAS_ANGLE:
+      self.update_angle_filter(CC, CS)
+
     if (self.frame % self.p.STEER_STEP) == 0:
       if self.CP.flags & SubaruFlags.LKAS_ANGLE:
         can_sends.append(self.lateral_angle(CC, CS))
@@ -165,6 +299,10 @@ class CarController(CarControllerBase, SnGCarController):
         if self.CP.flags & SubaruFlags.SEND_INFOTAINMENT:
           can_sends.append(subarucan.create_es_infotainment(self.packer, self.frame // 10, CS.es_infotainment_msg, hud_control.visualAlert))
 
+        # Panda blocks the camera's copy, so replace it once one has been seen, or the dash loses it.
+        if CS.es_lkas_alert_msg is not None and not self.CP.openpilotLongitudinalControl:
+          can_sends.append(subarucan.create_es_lkas_alert(self.packer, self.frame // 10, CS.es_lkas_alert_msg, hud_control.visualAlert))
+
       if self.CP.openpilotLongitudinalControl:
         if self.frame % 5 == 0:
           long_bus = CanBus.alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else CanBus.main
@@ -198,6 +336,7 @@ class CarController(CarControllerBase, SnGCarController):
           can_sends.append(subarucan.create_es_static_2(self.packer))
 
     can_sends.extend(SnGCarController.create_stop_and_go(self, self.packer, CC, CS, self.frame))
+    can_sends.extend(ComfortCarController.create_comfort(self, self.packer, CS, self.frame))
 
     new_actuators = actuators.as_builder()
     if self.CP.flags & SubaruFlags.LKAS_ANGLE:

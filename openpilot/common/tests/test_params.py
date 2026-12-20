@@ -35,6 +35,22 @@ class TestParams(OpenpilotTestCase):
     assert self.params.get("DongleId") is not None
     assert not os.path.isfile(undefined_param)
 
+  def test_params_get_cleared_offroad_transition(self):
+    # pandad applies car safety from these at the next ignition; nothing from the previous drive may be
+    # left for it, or it configures safety before card fingerprints and a Subaru EPS faults on the gap.
+    self.params.put("CarParams", b"test", block=True)
+    self.params.put("CarParamsSP", b"prior drive", block=True)
+    self.params.put_bool("ControlsReady", True, block=True)
+    self.params.put_bool("FirmwareQueryDone", True, block=True)
+    self.params.put("CurrentRoute", "test", block=True)
+
+    self.params.clear_all(ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION)
+    assert self.params.get("CarParams") is None
+    assert self.params.get("CarParamsSP") is None
+    assert not self.params.get_bool("ControlsReady")
+    assert not self.params.get_bool("FirmwareQueryDone")
+    assert self.params.get("CurrentRoute") is not None
+
   def test_params_two_things(self):
     self.params.put("DongleId", "bob", block=True)
     self.params.put("AthenadPid", 123, block=True)
@@ -113,6 +129,23 @@ class TestParams(OpenpilotTestCase):
     assert len(keys) > 20
     assert len(keys) == len(set(keys))
     assert b"CarParams" in keys
+
+  def test_params_all_keys_by_flag(self):
+    all_keys = set(self.params.all_keys())
+
+    for flag in (ParamKeyFlag.BACKUP, ParamKeyFlag.PERSISTENT, ParamKeyFlag.CLEAR_ON_MANAGER_START):
+      flagged = self.params.all_keys(flag)
+      assert len(flagged) > 0
+      assert len(flagged) == len(set(flagged))
+      for k in flagged:
+        k.decode("utf-8")
+        assert k in all_keys
+        self.params.check_key(k)
+
+    backup_keys = set(self.params.all_keys(ParamKeyFlag.BACKUP))
+    assert b"LongitudinalPersonality" in backup_keys
+    assert b"Mads" in backup_keys
+    assert b"CarParams" not in backup_keys
 
   def test_params_default_value(self):
     self.params.remove("LanguageSetting")

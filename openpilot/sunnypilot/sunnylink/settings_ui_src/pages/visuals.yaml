@@ -20,6 +20,8 @@ sections:
     widget: toggle
     title: Steering Arc
     description: Display steering arc on the driving screen when lateral control is enabled.
+    visibility:
+    - $ref: '#/macros/hide_on_mici'
   - key: ShowTurnSignals
     widget: toggle
     title: Display Turn Signals
@@ -102,9 +104,9 @@ sections:
   - key: LeadDepartAlert
     widget: toggle
     title: Lead Departure Alert (Beta)
-    description: 'A chime and on-screen alert will play when you are stopped, and the vehicle in front of you start moving.
-      On-screen visual alert is only available on comma 3X. Note: This chime is only designed as a notification. It is the
-      driver''s responsibility to observe their environment and make decisions accordingly.'
+    description: Chime when the vehicle ahead moves while you are stopped. Also works during EyeSight HOLD on the
+      2024-25 Crosstrek. The visual alert is only available on comma 3X. This does not resume cruise or check that
+      the road is clear. The driver must decide when to move.
   - key: RainbowMode
     widget: toggle
     title: Tesla Rainbow Mode

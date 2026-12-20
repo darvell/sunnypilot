@@ -1,23 +1,16 @@
 import copy
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, create_button_events, structs
+from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.subaru.values import DBC, CanBus, SubaruFlags
+from opendbc.car.subaru.values import CAR, DBC, CanBus, SubaruFlags
 from opendbc.car import CanSignalRateCalculator
 
 from opendbc.sunnypilot.car.subaru.mads import MadsCarState
+from opendbc.sunnypilot.car.subaru.comfort import ComfortCarState
 from opendbc.sunnypilot.car.subaru.stop_and_go import SnGCarState
 
-ButtonType = structs.CarState.ButtonEvent.Type
-CRUISE_BUTTONS = {
-  "Set": ButtonType.decelCruise,
-  "Resume": ButtonType.accelCruise,
-  "Main": ButtonType.mainCruise,
-}
-
-
-class CarState(CarStateBase, MadsCarState, SnGCarState):
+class CarState(CarStateBase, MadsCarState, SnGCarState, ComfortCarState):
   BSM_STALE_FRAMES = 20
   BSM_APPROACHING_HOLD_FRAMES = 100
   SONAR_STALE_FRAMES = 20
@@ -26,6 +19,7 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     CarStateBase.__init__(self, CP, CP_SP)
     MadsCarState.__init__(self, CP, CP_SP)
     SnGCarState.__init__(self, CP, CP_SP)
+    ComfortCarState.__init__(self, CP, CP_SP)
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
     self.shifter_values = can_define.dv["Transmission"]["Gear"]
 
@@ -34,7 +28,8 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     self.left_approaching_hold_frames = 0
     self.right_approaching_hold_frames = 0
     self.sonar_stale_frames = self.SONAR_STALE_FRAMES + 1
-    self.cruise_button_states = {signal: False for signal in CRUISE_BUTTONS}
+    self.gen3_cruise_main_prev: bool | None = None
+    self.es_lkas_alert_msg: dict[str, float] | None = None
 
   @staticmethod
   def _feature_state(available, disabled):
@@ -42,22 +37,50 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     return 1 if available else (3 if disabled else 2)
 
   def update_alpha_long_cruise_state(self, cp_alt, ret):
-    # EyeSight is disabled in alpha long. The ECM-side CruiseControl message
-    # still reports the physical main switch, while engagement is owned by
-    # selfdrive and must not be inferred from our own emulated ES_Status.
+    # EyeSight is disabled in alpha long, so engagement cannot be inferred from
+    # our own replacement ES_Status. The observed Gen3 CruiseControl payload has
+    # a dedicated active-low main state at bit 28; the legacy Cruise_On and
+    # Cruise_Activated definitions do not change with the car's ACC state.
+    main_on = not bool(cp_alt.vl["CruiseControl"]["Gen3_Cruise_Off"])
     ret.cruiseState.enabled = False
-    ret.cruiseState.available = cp_alt.vl["CruiseControl"]["Cruise_On"] != 0
+    ret.cruiseState.available = main_on
+    # Direct longitudinal actuation can restart without a stock ACC resume command.
+    # A stale EyeSight standstill bit would otherwise trap longcontrol in its stopping state.
+    ret.cruiseState.standstill = False
 
-    cruise_buttons = cp_alt.vl["Cruise_Buttons"]
-    button_events = []
-    for signal, button_type in CRUISE_BUTTONS.items():
-      current = bool(cruise_buttons[signal])
-      button_events += create_button_events(int(current), int(self.cruise_button_states[signal]), {1: button_type})
-      self.cruise_button_states[signal] = current
-    ret.buttonEvents = button_events
+    ret.buttonEvents = []
+    # The broadcast 0x146 Set/Resume definitions remain zero on the Gen3 routes.
+    # Use a deliberate cruise-main off-to-on edge as a virtual Set release instead:
+    # this initializes openpilot's set speed at the current vehicle speed and is
+    # mirrored by Panda safety. The first observed main-on frame never auto-engages.
+    if self.gen3_cruise_main_prev is not None and main_on and not self.gen3_cruise_main_prev and not ret.brakePressed and not ret.gasPressed:
+      event = structs.CarState.ButtonEvent.new_message()
+      event.type = structs.CarState.ButtonEvent.Type.decelCruise
+      event.pressed = False
+      ret.buttonEvents = [event]
+    self.gen3_cruise_main_prev = main_on
+
+  def update_hold_lead(self, cp_alt, cp_cam, ret, ret_sp):
+    # Report the measured gap only during a confirmed EyeSight stay-stopped
+    # episode. This is neither a radar track nor a request to resume cruise.
+    if not (ret.standstill and ret.cruiseState.standstill and ret.cruiseState.enabled and ret.cruiseState.available):
+      return
+    distance, status, dash = self.es_distance_msg, self.es_status_msg, self.es_dashstatus_msg
+    if (ret.cruiseState.nonAdaptive or ret.accFaulted or not status['Cruise_Hold'] or not distance['Car_Follow'] or
+        not dash['Car_Follow'] or status['Cruise_Fault'] or dash['Cruise_Fault'] or dash['Cruise_Soft_Disable'] or
+        distance['Cruise_Soft_Disable'] or distance['Cruise_Cancel'] or distance['Cruise_Set'] or distance['Cruise_Resume']):
+      return
+    t = cp_alt.ts_nanos['ES_Distance']['Close_Distance']
+    status_t = cp_alt.ts_nanos['ES_Status']['Cruise_Hold']
+    dash_t = cp_cam.ts_nanos['ES_DashStatus']['Cruise_State']
+    # Two periods of the 20 Hz status and 10 Hz dash streams. Raw 255 means out of range.
+    if (min(t, status_t, dash_t) > 0 and abs(t - status_t) <= 100_000_000 and abs(t - dash_t) <= 200_000_000
+        and 0 < distance['Close_Distance'] < 4.99):
+      ret_sp.stockHoldLeadDistance = distance['Close_Distance']
+      ret_sp.stockHoldLeadMonoTime = t
 
   def update_subaru_surroundings(self, cp, cp_cam, ret, ret_sp):
-    if self.CP.enableBsm:
+    if self.CP.flags & SubaruFlags.HAS_BSM:
       bsm = cp.vl["BSD_RCTA"]
       bsm_updated = len(cp.vl_all["BSD_RCTA"]["L_ADJACENT"]) > 0
       self.bsm_stale_frames = 0 if bsm_updated else self.bsm_stale_frames + 1
@@ -201,19 +224,26 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
       self.ready = not cp_cam.vl["ES_DashStatus"]["Not_Ready_Startup"]
     else:
       ret.steerFaultTemporary = cp.vl["Steering_Torque"]["Steer_Warning"] == 1
-      ret.cruiseState.nonAdaptive = cp_cam.vl["ES_DashStatus"]["Conventional_Cruise"] == 1
-      ret.cruiseState.standstill = cp_cam.vl["ES_DashStatus"]["Cruise_State"] == 3
-      ret.stockFcw = (cp_cam.vl["ES_LKAS_State"]["LKAS_Alert"] == 1) or \
-                     (cp_cam.vl["ES_LKAS_State"]["LKAS_Alert"] == 2)
+      if not self.CP.openpilotLongitudinalControl:
+        ret.cruiseState.nonAdaptive = cp_cam.vl["ES_DashStatus"]["Conventional_Cruise"] == 1
+        ret.cruiseState.standstill = cp_cam.vl["ES_DashStatus"]["Cruise_State"] == 3
+        ret.stockFcw = (cp_cam.vl["ES_LKAS_State"]["LKAS_Alert"] == 1) or \
+                       (cp_cam.vl["ES_LKAS_State"]["LKAS_Alert"] == 2)
 
       self.es_lkas_state_msg = copy.copy(cp_cam.vl["ES_LKAS_State"])
+      # Only replace the camera's duplicate LKAS alert once one has arrived; it is registered as optional
+      # in get_can_parsers so cameras that never send it do not invalidate CAN.
+      if self.CP.flags & SubaruFlags.LKAS_ANGLE and cp_cam.ts_nanos["ES_LKAS_Alert"]["LKAS_Alert_Msg"] != 0:
+        self.es_lkas_alert_msg = copy.copy(cp_cam.vl["ES_LKAS_Alert"])
       self.es_brake_msg = copy.copy(cp_es_brake.vl["ES_Brake"])
 
       # TODO: Hybrid cars don't have ES_Distance, need a replacement
       if not (self.CP.flags & SubaruFlags.HYBRID):
-        # 8 is known AEB, there are a few other values related to AEB we ignore
-        ret.stockAeb = (cp_es_distance.vl["ES_Brake"]["AEB_Status"] == 8) and \
-                       (cp_es_distance.vl["ES_Brake"]["Brake_Pressure"] != 0)
+        # EyeSight is silent in alpha long, so its final AEB state must not remain latched in CarState.
+        if not self.CP.openpilotLongitudinalControl:
+          # 8 is known AEB, there are a few other values related to AEB we ignore
+          ret.stockAeb = (cp_es_distance.vl["ES_Brake"]["AEB_Status"] == 8) and \
+                         (cp_es_distance.vl["ES_Brake"]["Brake_Pressure"] != 0)
 
         self.es_status_msg = copy.copy(cp_es_brake.vl["ES_Status"])
         self.cruise_control_msg = copy.copy(cp_cruise.vl["CruiseControl"])
@@ -225,15 +255,21 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     if self.CP.flags & SubaruFlags.SEND_INFOTAINMENT:
       self.es_infotainment_msg = copy.copy(cp_cam.vl["ES_Infotainment"])
 
+    if self.CP.carFingerprint == CAR.SUBARU_CROSSTREK_2025 and not self.CP.openpilotLongitudinalControl:
+      self.update_hold_lead(cp_alt, cp_cam, ret, ret_sp)
+
     MadsCarState.update_mads(self, ret, can_parsers)
-    SnGCarState.update(self, ret, can_parsers)
+    ComfortCarState.update_comfort(self, can_parsers)
+    SnGCarState.update_sng(self, ret, can_parsers)
 
     return ret, ret_sp
 
   @staticmethod
   def get_can_parsers(CP, CP_SP):
+    # The camera's duplicate LKAS alert is not sent by every camera, so never let it affect CAN validity.
+    cam_messages = [("ES_LKAS_Alert", float("nan"))] if CP.flags & SubaruFlags.LKAS_ANGLE else []
     return {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus.main),
-      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus.camera),
+      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], ComfortCarState.comfort_messages(CP), CanBus.main),
+      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_messages, CanBus.camera),
       Bus.alt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus.alt)
     }

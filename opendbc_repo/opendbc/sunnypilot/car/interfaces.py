@@ -12,15 +12,22 @@ from collections.abc import Callable
 
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanRecvCallable, CanSendCallable
+from opendbc.car.chrysler.values import ChryslerFlags
+from opendbc.car.ford.values import FordFlags
+from opendbc.car.gm.values import GMFlags
+from opendbc.car.honda.values import HondaFlags
 from opendbc.car.hyundai.values import HyundaiFlags
-from opendbc.car.subaru.values import CAR as SUBARU, SubaruFlags
-from opendbc.car.toyota.values import ToyotaSafetyFlags
+from opendbc.car.subaru.values import SubaruFlags
+from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
+from opendbc.car.volkswagen.values import VolkswagenFlags
 from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
 from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuningType
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
+from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
+from opendbc.sunnypilot.car.subaru.comfort import comfort_supported
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP, TeslaSafetyFlagsSP
-from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP
+from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
 
 
 class LatControlInputs(NamedTuple):
@@ -76,6 +83,29 @@ class NanoFFModel:
     return pred
 
 
+# upstream detects BSM per brand into each brand's HAS_BSM flag
+BSM_FLAGS = {
+  "chrysler": ChryslerFlags.HAS_BSM,
+  "ford": FordFlags.HAS_BSM,
+  "gm": GMFlags.HAS_BSM,
+  "honda": HondaFlags.HAS_BSM,
+  "hyundai": HyundaiFlags.HAS_BSM,
+  "subaru": SubaruFlags.HAS_BSM,
+  "toyota": ToyotaFlags.HAS_BSM,
+  "volkswagen": VolkswagenFlags.HAS_BSM,
+}
+
+
+def has_bsm(CP: structs.CarParams, CP_SP: structs.CarParamsSP | None) -> bool:
+  if CP.brand == "tesla":
+    return True
+  if CP.brand == "rivian":
+    return CP_SP is not None and bool(CP_SP.flags & RivianFlagsSP.LONGITUDINAL_HARNESS_UPGRADE)
+  if CP.brand == "toyota" and CP_SP is not None and bool(CP_SP.flags & ToyotaFlagsSP.ENHANCED_BSM):
+    return True
+  return CP.brand in BSM_FLAGS and bool(CP.flags & BSM_FLAGS[CP.brand])
+
+
 def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
                      params_list: list[dict[str, str]] | None = None,
                      can_recv: CanRecvCallable | None = None, can_send: CanSendCallable | None = None) -> None:
@@ -89,6 +119,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
   _initialize_tesla_mads_screen_button(CP, CP_SP, params_dict)
   _initialize_radar_tracks(CP, CP_SP, can_recv, can_send)
   _initialize_stop_and_go(CP, CP_SP, params_dict)
+  _initialize_subaru_comfort(CP, CP_SP, params_dict)
   _initialize_toyota(CP, CP_SP, params_dict)
 
 
@@ -141,32 +172,36 @@ def _initialize_radar_tracks(CP: structs.CarParams, CP_SP: structs.CarParamsSP,
 
 
 def _initialize_stop_and_go(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
-  # Stock EyeSight stop-and-go and alpha longitudinal are alternative control
-  # paths. Do not inject camera-side resume frames while alpha longitudinal is
-  # controlling the same vehicle.
-  if CP.brand != 'subaru' or CP.openpilotLongitudinalControl:
+  if CP.brand == 'subaru' and not CP.flags & (SubaruFlags.GLOBAL_GEN2 | SubaruFlags.HYBRID):
+    stop_and_go = int(params_dict.get("SubaruStopAndGo", 0)) == 1
+    stop_and_go_manual_parking_brake = int(params_dict.get("SubaruStopAndGoManualParkingBrake", 0)) == 1
+
+    if stop_and_go:
+      CP_SP.flags |= SubaruFlagsSP.STOP_AND_GO.value
+    if stop_and_go_manual_parking_brake:
+      CP_SP.flags |= SubaruFlagsSP.STOP_AND_GO_MANUAL_PARKING_BRAKE.value
+    if stop_and_go or stop_and_go_manual_parking_brake:
+      CP_SP.safetyParam |= SubaruSafetyFlagsSP.STOP_AND_GO
+
+
+def _initialize_subaru_comfort(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  if CP.brand != 'subaru' or not comfort_supported(CP.carFingerprint):
     return
 
-  supported = not CP.flags & (SubaruFlags.GLOBAL_GEN2 | SubaruFlags.HYBRID) or CP.carFingerprint == SUBARU.SUBARU_CROSSTREK_2025
-  if not supported:
-    return
-
-  stop_and_go = int(params_dict.get("SubaruStopAndGo", 0)) == 1
-  stop_and_go_manual_parking_brake = int(params_dict.get("SubaruStopAndGoManualParkingBrake", 0)) == 1
-
-  if stop_and_go:
-    CP_SP.flags |= SubaruFlagsSP.STOP_AND_GO.value
-  if stop_and_go_manual_parking_brake:
-    CP_SP.flags |= SubaruFlagsSP.STOP_AND_GO_MANUAL_PARKING_BRAKE.value
-  if stop_and_go or stop_and_go_manual_parking_brake:
-    CP.autoResumeSng = True
-    CP_SP.safetyParam |= SubaruSafetyFlagsSP.STOP_AND_GO
+  if int(params_dict.get("SubaruAutoVehicleHold", 0)) == 1:
+    CP_SP.flags |= SubaruFlagsSP.AUTO_VEHICLE_HOLD.value
+    CP_SP.safetyParam |= SubaruSafetyFlagsSP.AUTO_VEHICLE_HOLD
+  if int(params_dict.get("SubaruStopStartOff", 0)) == 1:
+    CP_SP.flags |= SubaruFlagsSP.STOP_START_OFF.value
+    CP_SP.safetyParam |= SubaruSafetyFlagsSP.STOP_START_OFF
 
 
 def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
   if CP.brand == 'toyota':
     toyota_stock_long = int(params_dict.get("ToyotaEnforceStockLongitudinal", 0)) == 1
     toyota_stop_and_go_hack = int(params_dict.get("ToyotaStopAndGoHack", 0)) == 1
+    toyota_enhanced_bsm = int(params_dict.get("ToyotaEnhancedBsm", 0)) == 1
+    toyota_tss2_smooth = int(params_dict.get("ToyotaTSS2Smooth", 0)) == 1
 
     if toyota_stock_long:
       CP_SP.flags |= ToyotaFlagsSP.STOCK_LONGITUDINAL.value
@@ -176,3 +211,10 @@ def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
 
     if toyota_stop_and_go_hack and CP.openpilotLongitudinalControl:
       CP_SP.flags |= ToyotaFlagsSP.STOP_AND_GO_HACK.value
+
+    if toyota_enhanced_bsm and not CP.flags & ToyotaFlags.SECOC:
+      CP_SP.flags |= ToyotaFlagsSP.ENHANCED_BSM.value
+      CP_SP.safetyParam |= ToyotaSafetyFlagsSP.ENHANCED_BSM
+
+    if toyota_tss2_smooth and CP.flags & ToyotaFlags.TSS2 and CP.openpilotLongitudinalControl:
+      CP_SP.flags |= ToyotaFlagsSP.TSS2_SMOOTH.value

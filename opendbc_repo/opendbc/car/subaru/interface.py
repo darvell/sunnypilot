@@ -3,7 +3,7 @@ from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.subaru.carcontroller import CarController
 from opendbc.car.subaru.carstate import CarState
-from opendbc.car.subaru.values import CAR, GLOBAL_ES_ADDR, SubaruFlags, SubaruSafetyFlags
+from opendbc.car.subaru.values import CAR, GEN3_LONGITUDINAL_READY, GLOBAL_ES_ADDR, SubaruFlags, SubaruSafetyFlags
 
 
 class CarInterface(CarInterfaceBase):
@@ -29,10 +29,12 @@ class CarInterface(CarInterfaceBase):
       ret.flags |= SubaruFlags.SEND_INFOTAINMENT.value
 
     if ret.flags & SubaruFlags.PREGLOBAL:
-      ret.enableBsm = 0x25c in fingerprint[0]
+      if 0x25c in fingerprint[0]:
+        ret.flags |= SubaruFlags.HAS_BSM.value
       ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.subaruPreglobal)]
     else:
-      ret.enableBsm = 0x228 in fingerprint[0]
+      if 0x228 in fingerprint[0]:
+        ret.flags |= SubaruFlags.HAS_BSM.value
       ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.subaru)]
       if ret.flags & SubaruFlags.GLOBAL_GEN2:
         ret.safetyConfigs[0].safetyParam |= SubaruSafetyFlags.GEN2.value
@@ -47,6 +49,11 @@ class CarInterface(CarInterfaceBase):
 
     if ret.flags & SubaruFlags.LKAS_ANGLE:
       ret.steerControlType = structs.CarParams.SteerControlType.angle
+
+      if candidate == CAR.SUBARU_CROSSTREK_2025:
+        # Only a seed: lagd starts at steerActuatorDelay + 0.2 s and learns. Our 2024 Crosstrek
+        # learned 0.258 s total (9/9 valid blocks), so 0.06 seeds it on the answer instead of 0.3.
+        ret.steerActuatorDelay = 0.06
 
     elif candidate == CAR.SUBARU_ASCENT:
       ret.steerActuatorDelay = 0.3  # end-to-end angle controller
@@ -92,8 +99,10 @@ class CarInterface(CarInterfaceBase):
     else:
       raise ValueError(f"unknown car: {candidate}")
 
-    # Experimental and data-derived for the Gen3 Crosstrek only. Other Subaru platforms stay disabled.
-    ret.alphaLongitudinalAvailable = candidate == CAR.SUBARU_CROSSTREK_2025
+    # The legacy CruiseControl and Cruise_Buttons bits are not valid on observed Gen3 traffic.
+    # Engagement instead uses the validated active-low cruise-main state: a deliberate off-to-on
+    # edge requests control, while main-off, brake, and the ordinary safety checks revoke it.
+    ret.alphaLongitudinalAvailable = candidate == CAR.SUBARU_CROSSTREK_2025 and GEN3_LONGITUDINAL_READY
     ret.openpilotLongitudinalControl = alpha_long and ret.alphaLongitudinalAvailable
     # EyeSight is silenced for alpha long, so its engagement state and set speed
     # cannot remain the source of truth. Use openpilot's button-driven cruise state.
@@ -127,11 +136,17 @@ class CarInterface(CarInterfaceBase):
   @staticmethod
   def init(CP, CP_SP, can_recv, can_send, communication_control=None):
     if CP.flags & SubaruFlags.DISABLE_EYESIGHT:
+      if CP.flags & SubaruFlags.LKAS_ANGLE:
+        raise RuntimeError("Gen3 EyeSight disable must be qualified before constructing longitudinal CarParams")
       if communication_control is None:
         communication_control = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, uds.CONTROL_TYPE.DISABLE_RX_DISABLE_TX, uds.MESSAGE_TYPE.NORMAL])
       disable_ecu(can_recv, can_send, bus=2, addr=GLOBAL_ES_ADDR, com_cont_req=communication_control)
 
   @staticmethod
   def deinit(CP, can_recv, can_send):
+    if not CP.flags & SubaruFlags.DISABLE_EYESIGHT:
+      return False
     communication_control = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, uds.CONTROL_TYPE.ENABLE_RX_ENABLE_TX, uds.MESSAGE_TYPE.NORMAL])
-    CarInterface.init(CP, can_recv, can_send, communication_control)
+    # Do not route through init: its CP_SP argument previously shifted the callbacks and request bytes.
+    # An acknowledgement is diagnostic evidence only, not proof of safe stock control restoration.
+    return disable_ecu(can_recv, can_send, bus=2, addr=GLOBAL_ES_ADDR, com_cont_req=communication_control, retry=1)

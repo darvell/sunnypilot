@@ -1,4 +1,5 @@
-#pragma once
+#ifndef SAFETY_MODES_SUBARU_H
+#define SAFETY_MODES_SUBARU_H
 
 #include "opendbc/safety/declarations.h"
 #include "opendbc/safety/modes/subaru_common.h"
@@ -28,6 +29,8 @@
 #define MSG_SUBARU_Steering_2            0x11aU
 #define MSG_SUBARU_Wheel_Speeds          0x13aU
 #define MSG_SUBARU_Brake_Pedal           0x139U
+#define MSG_SUBARU_Dashlights            0x390U
+#define MSG_SUBARU_Comfort_Control       0x6BBU
 
 #define MSG_SUBARU_ES_LKAS               0x122U
 #define MSG_SUBARU_ES_LKAS_ANGLE         0x124U
@@ -37,6 +40,7 @@
 #define MSG_SUBARU_ES_DashStatus         0x321U
 #define MSG_SUBARU_ES_LKAS_State         0x322U
 #define MSG_SUBARU_ES_Infotainment       0x323U
+#define MSG_SUBARU_ES_LKAS_Alert         0x3C4U
 #define MSG_SUBARU_ES_HighBeamAssist     0x22AU
 #define MSG_SUBARU_ES_STATIC_1           0x325U
 #define MSG_SUBARU_ES_STATIC_2           0x121U
@@ -47,13 +51,25 @@
 #define SUBARU_CAM_BUS  2U
 
 #define SUBARU_BASE_TX_MSGS(alt_bus, lkas_msg) \
-  {lkas_msg,                     SUBARU_MAIN_BUS, 8, .check_relay = true},  \
+  {(lkas_msg),                   SUBARU_MAIN_BUS, 8, .check_relay = true},  \
   {MSG_SUBARU_ES_DashStatus,     SUBARU_MAIN_BUS, 8, .check_relay = true},  \
   {MSG_SUBARU_ES_LKAS_State,     SUBARU_MAIN_BUS, 8, .check_relay = true},  \
   {MSG_SUBARU_ES_Infotainment,   SUBARU_MAIN_BUS, 8, .check_relay = true},  \
 
+// LKAS_ANGLE cameras repeat their LKAS alert on a second address the dash also reads. openpilot replaces it
+// so the stock "Keep hands on wheel" nag stays off while openpilot steers.
+#define SUBARU_LKAS_ALERT_TX_MSGS \
+  {MSG_SUBARU_ES_LKAS_Alert,     SUBARU_MAIN_BUS, 8, .check_relay = true}, \
+
+// Auto Vehicle Hold and the auto start-stop shutoff, which the Gen2 Crosstrek forgets every ignition cycle.
+// The car sends both messages itself, so relay checking would fault; the tx hook keeps them inert unless
+// the driver opted in, and pins their content to the one request openpilot makes.
+#define SUBARU_COMFORT_TX_MSGS \
+  {MSG_SUBARU_Comfort_Control,   SUBARU_ALT_BUS,  8, .check_relay = false}, \
+  {MSG_SUBARU_Dashlights,        SUBARU_ALT_BUS,  8, .check_relay = false}, \
+
 #define SUBARU_COMMON_TX_MSGS(alt_bus) \
-  {MSG_SUBARU_ES_Distance, alt_bus, 8, .check_relay = false}, \
+  {MSG_SUBARU_ES_Distance, (alt_bus), 8, .check_relay = false}, \
 
 #define SUBARU_COMMON_LONG_TX_MSGS(alt_bus) \
   {MSG_SUBARU_ES_Distance,       alt_bus,         8, .check_relay = true}, \
@@ -73,9 +89,9 @@
 #define SUBARU_COMMON_RX_CHECKS(alt_bus)                                                                                                         \
   {.msg = {{MSG_SUBARU_Throttle,        SUBARU_MAIN_BUS, 8, 100U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
   {.msg = {{MSG_SUBARU_Steering_Torque, SUBARU_MAIN_BUS, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
-  {.msg = {{MSG_SUBARU_Wheel_Speeds,    alt_bus,         8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
-  {.msg = {{MSG_SUBARU_Brake_Status,    alt_bus,         8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
-  {.msg = {{MSG_SUBARU_CruiseControl,   alt_bus,         8, 20U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+  {.msg = {{MSG_SUBARU_Wheel_Speeds,    (alt_bus),       8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+  {.msg = {{MSG_SUBARU_Brake_Status,    (alt_bus),       8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+  {.msg = {{MSG_SUBARU_CruiseControl,   (alt_bus),       8, 20U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
   {.msg = {{MSG_SUBARU_ES_LKAS_State,   SUBARU_CAM_BUS,  8, 10U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
 
 #define SUBARU_LKAS_ANGLE_RX_CHECKS(alt_bus)                                                                                                    \
@@ -86,6 +102,7 @@
   {.msg = {{MSG_SUBARU_ES_Status,       alt_bus,         8, 20U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
   {.msg = {{MSG_SUBARU_Steering_2,      SUBARU_MAIN_BUS, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
   {.msg = {{MSG_SUBARU_ES_LKAS_State,   SUBARU_CAM_BUS,  8, 10U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+  {.msg = {{MSG_SUBARU_ES_DashStatus,   SUBARU_CAM_BUS,  8, 10U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
 
 #define SUBARU_LKAS_ANGLE_LONG_RX_CHECKS(alt_bus)                                                                                               \
   {.msg = {{MSG_SUBARU_Throttle,        SUBARU_MAIN_BUS, 8, 100U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
@@ -93,14 +110,7 @@
   {.msg = {{MSG_SUBARU_Wheel_Speeds,    alt_bus,         8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
   {.msg = {{MSG_SUBARU_Brake_Status,    alt_bus,         8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
   {.msg = {{MSG_SUBARU_CruiseControl,   alt_bus,         8, 20U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
-  {.msg = {{MSG_SUBARU_Cruise_Buttons,  alt_bus,         8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
   {.msg = {{MSG_SUBARU_Steering_2,      SUBARU_MAIN_BUS, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
-
-static bool subaru_gen2 = false;
-static bool subaru_lkas_angle = false;
-static bool subaru_longitudinal = false;
-static bool subaru_set_button_prev = false;
-static bool subaru_resume_button_prev = false;
 
 static uint32_t subaru_get_checksum(const CANPacket_t *msg) {
   return (uint8_t)msg->data[0];
@@ -111,97 +121,90 @@ static uint8_t subaru_get_counter(const CANPacket_t *msg) {
 }
 
 static uint32_t subaru_compute_checksum(const CANPacket_t *msg) {
-  int len = GET_LEN(msg);
+  uint32_t len = GET_LEN(msg);
   uint8_t checksum = (uint8_t)(msg->addr) + (uint8_t)((unsigned int)(msg->addr) >> 8U);
-  for (int i = 1; i < len; i++) {
+  for (uint32_t i = 1U; i < len; i++) {
     checksum += (uint8_t)msg->data[i];
   }
   return checksum;
 }
 
 static void subaru_rx_hook(const CANPacket_t *msg) {
-  const unsigned int alt_main_bus = subaru_gen2 ? SUBARU_ALT_BUS : SUBARU_MAIN_BUS;
+  const unsigned int alt_main_bus = safety_setup.subaru_gen2 ? SUBARU_ALT_BUS : SUBARU_MAIN_BUS;
 
-  if ((msg->addr == MSG_SUBARU_Steering_Torque) && (msg->bus == SUBARU_MAIN_BUS)) {
-    int torque_driver_new;
-    torque_driver_new = ((GET_BYTES(msg, 0, 4) >> 16) & 0x7FFU);
-    torque_driver_new = -1 * to_signed(torque_driver_new, 11);
-    update_sample(&torque_driver, torque_driver_new);
+  if (msg_matches(msg, MSG_SUBARU_Steering_Torque, SUBARU_MAIN_BUS)) {
+    int torque_driver_new = -1 * to_signed((GET_BYTES_LE(msg, 0, 4) >> 16) & 0x7FFU, 11);
+    update_sample(&safety.torque_driver, torque_driver_new);
   }
 
-  if (subaru_lkas_angle && (msg->addr == MSG_SUBARU_Steering_2) && (msg->bus == SUBARU_MAIN_BUS)) {
-    int angle_meas_new = GET_BYTES(msg, 3, 3) & 0x1FFFFU;
+  if (safety_setup.subaru_lkas_angle && msg_matches(msg, MSG_SUBARU_Steering_2, SUBARU_MAIN_BUS)) {
+    int angle_meas_new = GET_BYTES_LE(msg, 3, 3) & 0x1FFFFU;
     angle_meas_new = -1 * to_signed(angle_meas_new, 17);
-    update_sample(&angle_meas, angle_meas_new);
+    update_sample(&safety.angle_meas, angle_meas_new);
   }
 
-  if ((msg->addr == MSG_SUBARU_ES_LKAS_State) && (msg->bus == SUBARU_CAM_BUS)) {
+  if (msg_matches(msg, MSG_SUBARU_ES_LKAS_State, SUBARU_CAM_BUS)) {
+    // The camera reports an LKAS button press as LKAS_Dash_State 1. Track release too: a latched press
+    // never produces another rising edge, so MADS could not be re-armed by the button after the first press
+    // while selfdrived still toggled it, leaving the two sides disagreeing.
     int lkas_hud = (msg->data[2] & 0x0CU) >> 2U;
-    if ((lkas_hud >= 1) && (lkas_hud <= 3)) {
-      mads_button_press = MADS_BUTTON_PRESSED;
-    }
+    safety.mads_button_press = (lkas_hud == 1) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
   }
 
-  // Stock longitudinal enters controls from the stock ACC state. Alpha long
-  // silences EyeSight, so it enters on the physical Set/Resume falling edge
-  // and uses the ECM's independent main/engaged state for immediate exits.
-  if (subaru_lkas_angle && !subaru_longitudinal && (msg->addr == MSG_SUBARU_ES_Status) && (msg->bus == alt_main_bus)) {
-    bool cruise_engaged = (msg->data[3] >> 5) & 1U;
+  // Angle-LKAS cars report cruise main through the camera, the same source selfdrived uses for
+  // cruiseState.available. The legacy CruiseControl main bit stays zero on Gen3 traffic.
+  if (safety_setup.subaru_lkas_angle && !safety_setup.subaru_longitudinal && msg_matches(msg, MSG_SUBARU_ES_DashStatus, SUBARU_CAM_BUS)) {
+    safety.acc_main_on = GET_BIT(msg, 49U);
+  }
+
+  // Angle cars use the stock ACC state from ES_Status, not the legacy CruiseControl bits.
+  if (safety_setup.subaru_lkas_angle && !safety_setup.subaru_longitudinal && msg_matches(msg, MSG_SUBARU_ES_Status, alt_main_bus)) {
+    bool cruise_engaged = GET_BIT(msg, 29U);
     pcm_cruise_check(cruise_engaged);
   }
-  if ((msg->addr == MSG_SUBARU_CruiseControl) && (msg->bus == alt_main_bus)) {
+  if (msg_matches(msg, MSG_SUBARU_CruiseControl, alt_main_bus)) {
     bool cruise_engaged = GET_BIT(msg, 41U);
-    acc_main_on = GET_BIT(msg, 40U);
 
-    if (subaru_longitudinal) {
-      if (!acc_main_on || (cruise_engaged_prev && !cruise_engaged)) {
-        controls_allowed = false;
+    if (safety_setup.subaru_longitudinal) {
+      // Gen3 Crosstrek bit 28 is an observed active-low cruise-main state.
+      // The legacy bits 40/41 and 0x146 button definitions do not describe
+      // driver intent on the captured 2024/2025 traffic. Require a deliberate
+      // main off-to-on edge after the initial sample to authorize controls.
+      safety.acc_main_on = !GET_BIT(msg, 28U);
+      if (!safety.subaru_gen3_main_seen) {
+        safety.subaru_gen3_main_seen = true;
+      } else if (safety.acc_main_on && !safety.subaru_gen3_main_prev && !safety.brake_pressed && !safety.gas_pressed) {
+        safety.controls_allowed = true;
+      } else {
       }
-      cruise_engaged_prev = cruise_engaged;
-    } else if (!subaru_lkas_angle) {
+      if (!safety.acc_main_on) {
+        safety.controls_allowed = false;
+      }
+      safety.subaru_gen3_main_prev = safety.acc_main_on;
+    } else if (!safety_setup.subaru_lkas_angle) {
+      safety.acc_main_on = GET_BIT(msg, 40U);
       pcm_cruise_check(cruise_engaged);
     } else {
     }
   }
-  if (subaru_longitudinal && (msg->addr == MSG_SUBARU_Cruise_Buttons) && (msg->bus == alt_main_bus)) {
-    bool main_button = GET_BIT(msg, 42U);
-    bool set_button = GET_BIT(msg, 43U);
-    bool resume_button = GET_BIT(msg, 44U);
-
-    if ((subaru_set_button_prev && !set_button) || (subaru_resume_button_prev && !resume_button)) {
-      controls_allowed = acc_main_on;
-    }
-    if (main_button) {
-      controls_allowed = false;
-    }
-
-    subaru_set_button_prev = set_button;
-    subaru_resume_button_prev = resume_button;
-  }
 
   // update vehicle moving with any non-zero wheel speed
-  if ((msg->addr == MSG_SUBARU_Wheel_Speeds) && (msg->bus == alt_main_bus)) {
-    uint32_t fr = (GET_BYTES(msg, 1, 3) >> 4) & 0x1FFFU;
-    uint32_t rr = (GET_BYTES(msg, 3, 3) >> 1) & 0x1FFFU;
-    uint32_t rl = (GET_BYTES(msg, 4, 3) >> 6) & 0x1FFFU;
-    uint32_t fl = (GET_BYTES(msg, 6, 2) >> 3) & 0x1FFFU;
+  if (msg_matches(msg, MSG_SUBARU_Wheel_Speeds, alt_main_bus)) {
+    uint32_t fr = (GET_BYTES_LE(msg, 1, 3) >> 4) & 0x1FFFU;
+    uint32_t rr = (GET_BYTES_LE(msg, 3, 3) >> 1) & 0x1FFFU;
+    uint32_t rl = (GET_BYTES_LE(msg, 4, 3) >> 6) & 0x1FFFU;
+    uint32_t fl = (GET_BYTES_LE(msg, 6, 2) >> 3) & 0x1FFFU;
 
-    vehicle_moving = (fr > 0U) || (rr > 0U) || (rl > 0U) || (fl > 0U);
-
+    safety.vehicle_moving = (fr | rr | rl | fl) != 0U;
     UPDATE_VEHICLE_SPEED((fr + rr + rl + fl) / 4.0 * 0.057 * KPH_TO_MS);
   }
 
-  if ((msg->addr == MSG_SUBARU_Brake_Status) && (msg->bus == alt_main_bus)) {
-    brake_pressed = (msg->data[7] >> 6) & 1U;
+  if (msg_matches(msg, MSG_SUBARU_Brake_Status, alt_main_bus)) {
+    safety.brake_pressed = GET_BIT(msg, 62U);
   }
 
-  if ((msg->addr == MSG_SUBARU_Throttle) && (msg->bus == SUBARU_MAIN_BUS)) {
-    subaru_stop_and_go_throttle_pedal = msg->data[4];
-    gas_pressed = msg->data[4] != 0U;
-  }
-
-  if ((msg->addr == MSG_SUBARU_Brake_Pedal) && (msg->bus == SUBARU_MAIN_BUS)) {
-    subaru_stop_and_go_brake_pedal_speed = GET_BYTES(msg, 2, 2) & 0xFFFU;
+  if (msg_matches(msg, MSG_SUBARU_Throttle, SUBARU_MAIN_BUS)) {
+    safety.gas_pressed = msg->data[4] != 0U;
   }
 }
 
@@ -224,7 +227,7 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
   // Match the validated Gen3 Crosstrek vehicle model used by the Python controller.
   const AngleSteeringParams SUBARU_ANGLE_STEERING_PARAMS = {
     .slip_factor = -0.0006281955319491566,
-    .steer_ratio = 17.0,
+    .steer_ratio = 14.7,
     .wheelbase = 2.6700000762939453,
   };
 
@@ -240,7 +243,7 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
     {0., 10., 30.},
     {410., 330., 330.},
   };
-  const float speed = vehicle_speed.min / VEHICLE_SPEED_FACTOR;
+  const float speed = safety.vehicle_speed.min / VEHICLE_SPEED_FACTOR;
   const int max_gas = safety_interpolate(SUBARU_MAX_GAS, speed) + 1;
   const int max_rpm = safety_interpolate(SUBARU_MAX_RPM, speed) + 1;
   const int max_brake = safety_interpolate(SUBARU_MAX_BRAKE, speed) + 1;
@@ -252,17 +255,16 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
 
   // steer cmd checks
   if (msg->addr == MSG_SUBARU_ES_LKAS) {
-    int desired_torque = ((GET_BYTES(msg, 0, 4) >> 16) & 0x1FFFU);
-    desired_torque = -1 * to_signed(desired_torque, 13);
+    int desired_torque = -1 * to_signed((GET_BYTES_LE(msg, 0, 4) >> 16) & 0x1FFFU, 13);
 
-    bool steer_req = (msg->data[3] >> 5) & 1U;
+    bool steer_req = GET_BIT(msg, 29U);
 
-    const TorqueSteeringLimits limits = subaru_gen2 ? SUBARU_GEN2_STEERING_LIMITS : SUBARU_STEERING_LIMITS;
-    violation |= steer_torque_cmd_checks(desired_torque, steer_req, limits);
+    const TorqueSteeringLimits limits = safety_setup.subaru_gen2 ? SUBARU_GEN2_STEERING_LIMITS : SUBARU_STEERING_LIMITS;
+    violation = steer_torque_cmd_checks(desired_torque, steer_req, limits);
   }
 
   if (msg->addr == MSG_SUBARU_ES_LKAS_ANGLE) {
-    int desired_angle = GET_BYTES(msg, 5, 3) & 0x1FFFFU;
+    int desired_angle = GET_BYTES_LE(msg, 5, 3) & 0x1FFFFU;
     desired_angle = -1 * to_signed(desired_angle, 17);
     bool lkas_request = GET_BIT(msg, 12U);
 
@@ -272,25 +274,32 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-  if ((msg->addr == MSG_SUBARU_Throttle) && (msg->bus == SUBARU_CAM_BUS)) {
-    const int throttle_pedal = msg->data[4];
-    violation |= subaru_common_stop_and_go_throttle_check(throttle_pedal);
+  // Auto Vehicle Hold on. Not gated on vehicle_moving: the request arms the hold, it does not brake; the car
+  // only holds after the driver has braked to a stop. The content pin keeps everything else this message
+  // carries out of reach: only the "on" request, with the steady-state bytes seen with the engine running.
+  if (msg->addr == MSG_SUBARU_Comfort_Control) {
+    const bool valid_header = (msg->data[1] & 0xF0U) == 0U;
+    const bool valid_request = msg->data[2] == 2U;
+    const bool valid_static = (msg->data[3] == 0x01U) && (msg->data[4] == 0x00U) && (msg->data[5] == 0x00U) &&
+                              (msg->data[6] == 0x0EU) && ((msg->data[7] == 0x00U) || (msg->data[7] == 0x0AU));
+    violation |= !safety_setup.subaru_avh || !valid_header || !valid_request || !valid_static;
   }
 
-  if ((msg->addr == MSG_SUBARU_Brake_Pedal) && (msg->bus == SUBARU_CAM_BUS)) {
-    const int brake_pedal_speed = GET_BYTES(msg, 2, 2) & 0xFFFU;
-    violation |= subaru_common_stop_and_go_brake_pedal_check(brake_pedal_speed, false);
+  // Auto start-stop shutoff: a dash button press. Only frames carrying the press are allowed; it only touches
+  // the engine's idle stop, which takes effect at the next standstill.
+  if (msg->addr == MSG_SUBARU_Dashlights) {
+    violation |= !safety_setup.subaru_stop_start_off || !GET_BIT(msg, 54U);
   }
 
   if (msg->addr == MSG_SUBARU_ES_Brake) {
-    int brake_pressure = GET_BYTES(msg, 2, 2);
+    int brake_pressure = GET_BYTES_LE(msg, 2, 2);
     violation |= subaru_longitudinal_cmd_checks(brake_pressure, 0, max_brake, 0);
   }
 
   if (msg->addr == MSG_SUBARU_ES_Distance) {
-    int cruise_throttle = GET_BYTES(msg, 2, 2) & 0x1FFFU;
-    bool cruise_cancel = (msg->data[7] >> 0) & 1U;
-    if (subaru_longitudinal) {
+    int cruise_throttle = GET_BYTES_LE(msg, 2, 2) & 0x1FFFU;
+    bool cruise_cancel = GET_BIT(msg, 56U);
+    if (safety_setup.subaru_longitudinal) {
       violation |= subaru_longitudinal_cmd_checks(cruise_throttle, SUBARU_MIN_GAS, max_gas, SUBARU_INACTIVE_GAS);
     } else {
       violation |= (cruise_throttle != SUBARU_INACTIVE_GAS);
@@ -299,19 +308,20 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
   }
 
   if (msg->addr == MSG_SUBARU_ES_Status) {
-    int cruise_rpm = GET_BYTES(msg, 2, 2) & 0x1FFFU;
+    int cruise_rpm = GET_BYTES_LE(msg, 2, 2) & 0x1FFFU;
     violation |= subaru_longitudinal_cmd_checks(cruise_rpm, 0, max_rpm, 0);
   }
 
   if (msg->addr == MSG_SUBARU_ES_UDS_Request) {
-    bool is_tester_present = (GET_BYTES(msg, 0, 4) == 0x00803E02U) && (GET_BYTES(msg, 4, 4) == 0x0U);
-    bool is_button_rdbi = (GET_BYTES(msg, 0, 4) == 0x30112203U) && (GET_BYTES(msg, 4, 4) == 0x0U);
+    bool is_tester_present = (GET_BYTES_LE(msg, 0, 4) == 0x00803E02U) && (GET_BYTES_LE(msg, 4, 4) == 0x0U);
+    bool is_button_rdbi = (GET_BYTES_LE(msg, 0, 4) == 0x30112203U) && (GET_BYTES_LE(msg, 4, 4) == 0x0U);
     violation |= !(is_tester_present || is_button_rdbi);
   }
 
-  if (violation){
+  if (violation) {
     tx = false;
   }
+
   return tx;
 }
 
@@ -329,23 +339,20 @@ static safety_config subaru_init(uint16_t param) {
   static const CanMsg SUBARU_LKAS_ANGLE_TX_MSGS[] = {
     SUBARU_BASE_TX_MSGS(SUBARU_MAIN_BUS, MSG_SUBARU_ES_LKAS_ANGLE)
     SUBARU_COMMON_TX_MSGS(SUBARU_MAIN_BUS)
+    SUBARU_LKAS_ALERT_TX_MSGS
   };
 
   static const CanMsg SUBARU_LKAS_ANGLE_GEN2_TX_MSGS[] = {
     SUBARU_BASE_TX_MSGS(SUBARU_ALT_BUS, MSG_SUBARU_ES_LKAS_ANGLE)
     SUBARU_COMMON_TX_MSGS(SUBARU_ALT_BUS)
+    SUBARU_LKAS_ALERT_TX_MSGS
+    SUBARU_COMFORT_TX_MSGS
   };
 
   static const CanMsg SUBARU_LKAS_ANGLE_GEN2_LONG_TX_MSGS[] = {
     SUBARU_BASE_TX_MSGS(SUBARU_ALT_BUS, MSG_SUBARU_ES_LKAS_ANGLE)
     SUBARU_COMMON_LONG_TX_MSGS(SUBARU_ALT_BUS)
     SUBARU_GEN2_LONG_ADDITIONAL_TX_MSGS()
-  };
-
-  static const CanMsg SUBARU_LKAS_ANGLE_GEN2_SNG_TX_MSGS[] = {
-    SUBARU_BASE_TX_MSGS(SUBARU_ALT_BUS, MSG_SUBARU_ES_LKAS_ANGLE)
-    SUBARU_COMMON_TX_MSGS(SUBARU_ALT_BUS)
-    SUBARU_STOP_AND_GO_TX_MSGS
   };
 
   static const CanMsg subaru_stop_and_go_tx_msgs[] = {
@@ -359,52 +366,57 @@ static safety_config subaru_init(uint16_t param) {
 
   const uint16_t SUBARU_PARAM_LONGITUDINAL = 2;
 
-  subaru_gen2 = GET_FLAG(param, SUBARU_PARAM_GEN2);
-  subaru_lkas_angle = GET_FLAG(param, SUBARU_PARAM_LKAS_ANGLE);
+  safety_setup.subaru_gen2 = GET_FLAG(param, SUBARU_PARAM_GEN2);
+  safety_setup.subaru_lkas_angle = GET_FLAG(param, SUBARU_PARAM_LKAS_ANGLE);
   // This fork only sets LONG for the explicitly selected Gen3 Crosstrek port.
   // Keep the release Panda's safety mode consistent with CarParams so the
   // validated 0x220/0x221/0x222 checks are active on the real device.
-  subaru_longitudinal = GET_FLAG(param, SUBARU_PARAM_LONGITUDINAL);
-  subaru_set_button_prev = false;
-  subaru_resume_button_prev = false;
+  safety_setup.subaru_longitudinal = GET_FLAG(param, SUBARU_PARAM_LONGITUDINAL);
+  safety.subaru_gen3_main_seen = false;
+  safety.subaru_gen3_main_prev = false;
 
   subaru_common_init();
 
+  // Only measured on the alt bus of Gen2 angle cars under stock longitudinal; refused everywhere else.
+  const uint16_t SUBARU_PARAM_SP_AVH = 2;
+  const uint16_t SUBARU_PARAM_SP_STOP_START_OFF = 4;
+  const bool subaru_comfort_bus = safety_setup.subaru_lkas_angle && safety_setup.subaru_gen2 && !safety_setup.subaru_longitudinal;
+  safety_setup.subaru_avh = subaru_comfort_bus && GET_FLAG(safety_setup.current_safety_param_sp, SUBARU_PARAM_SP_AVH);
+  safety_setup.subaru_stop_start_off = subaru_comfort_bus && GET_FLAG(safety_setup.current_safety_param_sp, SUBARU_PARAM_SP_STOP_START_OFF);
 
   safety_config ret;
-  if (subaru_lkas_angle) {
-    if (subaru_gen2) {
-      static RxCheck subaru_lkas_angle_gen2_rx_checks[] = {
+  if (safety_setup.subaru_lkas_angle) {
+    if (safety_setup.subaru_gen2) {
+      static const RxCheck subaru_lkas_angle_gen2_rx_checks[] = {
         SUBARU_LKAS_ANGLE_RX_CHECKS(SUBARU_ALT_BUS)
       };
-      static RxCheck subaru_lkas_angle_gen2_long_rx_checks[] = {
+      static const RxCheck subaru_lkas_angle_gen2_long_rx_checks[] = {
         SUBARU_LKAS_ANGLE_LONG_RX_CHECKS(SUBARU_ALT_BUS)
       };
-      ret = subaru_longitudinal ? BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_long_rx_checks, SUBARU_LKAS_ANGLE_GEN2_LONG_TX_MSGS) : \
-                                  (subaru_stop_and_go ? BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_rx_checks, SUBARU_LKAS_ANGLE_GEN2_SNG_TX_MSGS) : \
-                                                        BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_rx_checks, SUBARU_LKAS_ANGLE_GEN2_TX_MSGS));
+      ret = safety_setup.subaru_longitudinal ? BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_long_rx_checks, SUBARU_LKAS_ANGLE_GEN2_LONG_TX_MSGS) : \
+                                  BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_rx_checks, SUBARU_LKAS_ANGLE_GEN2_TX_MSGS);
     } else {
-      static RxCheck subaru_lkas_angle_rx_checks[] = {
+      static const RxCheck subaru_lkas_angle_rx_checks[] = {
         SUBARU_LKAS_ANGLE_RX_CHECKS(SUBARU_MAIN_BUS)
       };
       ret = BUILD_SAFETY_CFG(subaru_lkas_angle_rx_checks, SUBARU_LKAS_ANGLE_TX_MSGS);
     }
-  } else if (subaru_gen2) {
-    static RxCheck subaru_gen2_rx_checks[] = {
+  } else if (safety_setup.subaru_gen2) {
+    static const RxCheck subaru_gen2_rx_checks[] = {
       SUBARU_COMMON_RX_CHECKS(SUBARU_ALT_BUS)
     };
     ret = BUILD_SAFETY_CFG(subaru_gen2_rx_checks, SUBARU_GEN2_TX_MSGS);
   } else {
-    static RxCheck subaru_rx_checks[] = {
+    static const RxCheck subaru_rx_checks[] = {
       SUBARU_COMMON_RX_CHECKS(SUBARU_MAIN_BUS)
     };
-    ret = subaru_stop_and_go ? BUILD_SAFETY_CFG(subaru_rx_checks, subaru_stop_and_go_tx_msgs) : \
+    ret = safety_setup.subaru_stop_and_go ? BUILD_SAFETY_CFG(subaru_rx_checks, subaru_stop_and_go_tx_msgs) : \
                                BUILD_SAFETY_CFG(subaru_rx_checks, SUBARU_TX_MSGS);
   }
   return ret;
 }
 
-const safety_hooks subaru_hooks = {
+static const safety_hooks subaru_hooks = {
   .init = subaru_init,
   .rx = subaru_rx_hook,
   .tx = subaru_tx_hook,
@@ -412,3 +424,5 @@ const safety_hooks subaru_hooks = {
   .get_checksum = subaru_get_checksum,
   .compute_checksum = subaru_compute_checksum,
 };
+
+#endif  // SAFETY_MODES_SUBARU_H
