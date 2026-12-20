@@ -1,0 +1,165 @@
+name: xtrek ARM64 device package
+
+on:
+  push:
+    branches: [xtrek-device-build]
+    paths: [.github/workflows/xtrek-device-build.yaml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xtrek-device-build
+  cancel-in-progress: false
+
+env:
+  BUILD_DIR: /data/openpilot
+  SOURCE_SHA: ad4cbf30cbb013ba663e6b174a98f730b1bf5b20
+
+jobs:
+  build:
+    if: github.repository == 'darvell/sunnypilot'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Check out the published xtrek source and pins
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: recursive
+      - name: Verify source revision and get its model inputs
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          ./lfs.py pull --exclude=''
+
+      - name: Import the AGNOS system image this commit pins
+        run: |
+          read -r URL HASH HASH_RAW < <(python3 -c "import json; p = next(p for p in json.load(open('openpilot/common/hardware/comma/agnos.json')) if p['name'] == 'system'); print(p['url'], p['hash'], p['hash_raw'])")
+          curl -fsSL --retry 3 "$URL" | xz -dc -T0 > "$RUNNER_TEMP/system.sparse.img"
+          echo "$HASH  $RUNNER_TEMP/system.sparse.img" | sha256sum -c
+          sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends android-sdk-libsparse-utils
+          simg2img "$RUNNER_TEMP/system.sparse.img" "$RUNNER_TEMP/system.img" && rm "$RUNNER_TEMP/system.sparse.img"
+          echo "$HASH_RAW  $RUNNER_TEMP/system.img" | sha256sum -c
+          sudo mkdir -p /mnt/agnos && sudo mount -o loop,ro "$RUNNER_TEMP/system.img" /mnt/agnos
+          sudo tar -C /mnt/agnos --exclude=./etc/resolv.conf -c . | docker import - agnos  # a symlink into /run: docker writes its own
+          sudo umount /mnt/agnos && rm "$RUNNER_TEMP/system.img"
+
+      - name: Build Main Project in AGNOS
+        run: |
+          cat > "$RUNNER_TEMP/build.sh" <<'EOF'
+          set -e
+          source /etc/profile
+          set -x
+          export UV_PROJECT_ENVIRONMENT=${HOME}/venv
+          export UV_PYTHON_PREFERENCE=managed
+          export UV_PYTHON_INSTALL_DIR=${HOME}/uv/python
+          export VIRTUAL_ENV=$UV_PROJECT_ENVIRONMENT
+          mkdir -p "$HOME"
+          git config --global --add safe.directory '*'
+          cat /VERSION
+          clang --version | head -1
+          cd /src
+          uv sync
+          export PYTHONPATH="$BUILD_DIR:$BUILD_DIR/msgq_repo:$BUILD_DIR/opendbc_repo:$BUILD_DIR/rednose_repo:$BUILD_DIR/teleoprtc_repo:$BUILD_DIR/tinygrad_repo"
+          ./tools/release/release_files.py | xargs -0 cp -pR --parents -t "$BUILD_DIR" --
+          pip install -q tinymesa==25.2.7.2
+          # scons passes the warp commands only PATH, TMPDIR and PYTHONPATH, so the mock goes into the command itself
+          sed -i "s/'DEV=QCOM /'DEV=MOCK+QCOM HCQ_RUNTIME_DEV=CPU:LLVM:arm64,cortex-a75,fp-armv8,sha2,lse,neon,crc,aes /" "$BUILD_DIR/openpilot/selfdrive/modeld/SConscript"
+          grep -q "'DEV=MOCK+QCOM " "$BUILD_DIR/openpilot/selfdrive/modeld/SConscript"
+          # msgq builds the ION vision buffers only when /dev/ion exists; the device has one, the runner does not
+          touch /dev/ion
+          SCONS_CACHE=/data/scons_cache
+          mkdir -p "$SCONS_CACHE"
+          cd $BUILD_DIR
+          rm -rf /tmp/* || true
+          mkdir -p "$BUILD_DIR/tmp"
+          export TMPDIR="$BUILD_DIR/tmp"
+          SKIP_TINYGRAD_COMPILE=1 scons -j$(nproc) cache_dir="$SCONS_CACHE" --minimal
+          touch ${BUILD_DIR}/prebuilt
+          EOF
+          sudo mkdir -p "$BUILD_DIR" && sudo chown -R "$(id -u):$(id -g)" /data
+          # AGNOS mounts these at boot (usr/comma/boot.sh); its uv and pip shims remount / read-only and resize /tmp
+          # /root: scons drops HOME, so tinygrad's compile cache lands in root's home
+          docker run --rm --privileged -e CI=true -e HOME=/data/media/0/github -e BUILD_DIR \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=150m,nr_inodes=1m,mode=1777 --tmpfs /var:rw,exec,nosuid,nodev,size=128m,mode=755 \
+            --tmpfs /home:rw,exec,nosuid,nodev,size=100m,mode=755 --tmpfs /root:rw,exec,nosuid,nodev,size=1g,mode=700 \
+            -v "$GITHUB_WORKSPACE:/src" -v /data:/data -v "$RUNNER_TEMP/build.sh:/build.sh:ro" agnos bash /build.sh
+          sudo chown -R "$(id -u):$(id -g)" "$BUILD_DIR"
+
+      - name: Strip release tree
+        run: |
+          cd $BUILD_DIR
+          find . -name '*.a' -delete
+          find . -name '*.o' -delete
+          find . -name '*.os' -delete
+          find . -name '*.pyc' -delete
+          find . -name 'moc_*' -delete
+          find . -name '__pycache__' -type d -exec rm -rf {} +
+          find . -name 'SConstruct' -delete
+          find . -name 'SConscript' -delete
+          rm -rf .sconsign.dblite tools/release/ release/
+          rm -f openpilot/selfdrive/modeld/models/*.onnx*
+          rm -f openpilot/sunnypilot/modeld*/models/*.onnx*
+          find openpilot/third_party/ -name '*x86*' -exec rm -r {} +
+          find openpilot/third_party/ -name '*Darwin*' -exec rm -r {} +
+          rm -rf tinygrad_repo/test
+          SIZE_MB=$(du -sm . | cut -f1)
+          echo "release tree: ${SIZE_MB} MB"
+          [ "$SIZE_MB" -le 600 ] || { echo "::error::release tree is ${SIZE_MB} MB, over the 600 MB limit"; du -sm ./* ./*/* | sort -rn | head -20; exit 1; }
+          cd -
+
+      - name: Resolve the exact model and tinygrad revisions
+        id: models
+        run: |
+          set -euo pipefail
+          model_hash() {
+            git show "HEAD:openpilot/selfdrive/modeld/models/$1" | awk -F: '/^oid sha256:/{print $2}'
+          }
+          driving=$(model_hash driving_supercombo.onnx)
+          dm=$(model_hash dmonitoring_model.onnx)
+          [[ "$driving" =~ ^[0-9a-f]{64}$ && "$dm" =~ ^[0-9a-f]{64}$ ]]
+          echo "tinygrad=$(git rev-parse HEAD:tinygrad_repo)" >> "$GITHUB_OUTPUT"
+          echo "driving=$driving" >> "$GITHUB_OUTPUT"
+          echo "dm=$dm" >> "$GITHUB_OUTPUT"
+      - name: Download the matching driving and driver-monitoring binaries
+        uses: ./.github/workflows/download-hf-model
+        with:
+          hf_repo: sunnypilot/sunnypilot_models_v1
+          dest_dir: /data/openpilot/openpilot/selfdrive/modeld/models
+          tinygrad_ref: ${{ steps.models.outputs.tinygrad }}
+          models: |
+            [
+              {"hf_path": "models/defaults/small", "onnx_hash": "${{ steps.models.outputs.driving }}", "canonical": "driving_tinygrad.pkl"},
+              {"hf_path": "models/defaults/dm", "onnx_hash": "${{ steps.models.outputs.dm }}", "canonical": "dmonitoring_model_tinygrad.pkl"}
+            ]
+      - name: Verify and archive the device package
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD > "$BUILD_DIR/git_src_commit"
+          git log -1 --format=%cI > "$BUILD_DIR/git_src_commit_date"
+          cd "$BUILD_DIR"
+          test -f prebuilt
+          test -x launch_openpilot.sh
+          for device_model in driving_tinygrad dmonitoring_model_tinygrad dm_warp_1928x1208_tinygrad dm_warp_1344x760_tinygrad; do
+            test -s "openpilot/selfdrive/modeld/models/${device_model}.pkl"
+          done
+          file openpilot/selfdrive/pandad/pandad | grep -E 'ARM aarch64|ARM64'
+          test -s panda/board/obj/panda_h7.bin.signed
+          if find . -type f -size +100M -print | grep .; then
+            echo 'Package contains a file over the GitHub Git size limit.' >&2
+            exit 1
+          fi
+          tar -I 'zstd -T2' -cf "$GITHUB_WORKSPACE/xtrek-mici.tar.zst" .
+          cd "$GITHUB_WORKSPACE"
+          sha256sum xtrek-mici.tar.zst > xtrek-mici.tar.zst.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xtrek-mici
+          path: |
+            xtrek-mici.tar.zst
+            xtrek-mici.tar.zst.sha256
+          compression-level: 0
+          retention-days: 7
