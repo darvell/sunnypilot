@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from openpilot.common.time_helpers import system_time_valid
+from openpilot.selfdrive.ui.sunnypilot.mici.onroad.longitudinal_shadow import SHADOW_PARAM, stock_crosstrek
 from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigToggle, BigParamControl, BigCircleParamControl, GreyBigButton
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialog, BigInputDialog, BigConfirmationCircleButton
@@ -83,6 +84,10 @@ class DeveloperLayoutMici(NavScroller):
                                         toggle_callback=self._on_alpha_long_enabled,
                                         description="Use alpha openpilot longitudinal control instead of stock ACC. This may disable Automatic Emergency " +
                                                     "Braking (AEB).")
+    self._shadow_toggle = BigParamControl("longitudinal shadow", SHADOW_PARAM,
+                                          description="Compare the planner with measured acceleration in m/s² during EyeSight cruise. " +
+                                                      "Display only. No gas, brake, or resume commands. Recorded in normal route logs.")
+    self._shadow_toggle.set_visible(lambda: gui_app.sunnypilot_ui() and stock_crosstrek(ui_state.CP))
     self._navigation_toggle = BigParamControl("navigation (alpha)", "NavigationEnabled",
                                               description="Turn-by-turn navigation with a route map. Set a destination from comma connect.")
     self._debug_mode_toggle = BigParamControl("ui debug mode", "ShowDebugInfo",
@@ -97,6 +102,7 @@ class DeveloperLayoutMici(NavScroller):
       self._long_maneuver_toggle,
       self._lat_maneuver_toggle,
       self._alpha_long_toggle,
+      self._shadow_toggle,
       self._debug_mode_toggle,
       self._navigation_toggle,
     ])
@@ -109,10 +115,11 @@ class DeveloperLayoutMici(NavScroller):
       ("LongitudinalManeuverMode", self._long_maneuver_toggle),
       ("LateralManeuverMode", self._lat_maneuver_toggle),
       ("AlphaLongitudinalEnabled", self._alpha_long_toggle),
+      (SHADOW_PARAM, self._shadow_toggle),
       ("ShowDebugInfo", self._debug_mode_toggle),
       ("NavigationEnabled", self._navigation_toggle),
     )
-    onroad_blocked_toggles = (self._adb_toggle, self._joystick_toggle)
+    onroad_blocked_toggles = (self._adb_toggle, self._joystick_toggle, self._shadow_toggle)
     release_blocked_toggles = (self._joystick_toggle, self._long_maneuver_toggle, self._lat_maneuver_toggle, self._alpha_long_toggle, self._navigation_toggle)
     engaged_blocked_toggles = (self._long_maneuver_toggle, self._lat_maneuver_toggle, self._alpha_long_toggle)
 
