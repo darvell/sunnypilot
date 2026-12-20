@@ -20,7 +20,8 @@ from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
-from openpilot.selfdrive.car.helpers import convert_carControlSP, convert_to_capnp
+from openpilot.selfdrive.car.subaru_eyesight import EngineOffObservation, eyesight_traffic_present, observe_engine_off
+from openpilot.selfdrive.car.helpers import convert_to_capnp
 
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
@@ -89,7 +90,6 @@ class Car:
     self.eyesight_pre_disabled = False
     self.eyesight_keepalive_stop = threading.Event()
     self.eyesight_keepalive_thread: threading.Thread | None = None
-    self._maybe_pre_disable_subaru_eyesight()
 
     is_release = False  # self.params.get_bool("IsReleaseBranch")
     is_release_sp = self.params.get_bool("IsReleaseSpBranch")
@@ -114,7 +114,8 @@ class Car:
       init_params_list_sp = sunnypilot_interfaces.initialize_params(self.params)
 
       self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params,
-                        fixed_fingerprint, init_params_list_sp, is_release_sp)
+                        fixed_fingerprint, init_params_list_sp, is_release_sp,
+                        post_fingerprint_callback=self._maybe_disable_subaru_eyesight)
       sunnypilot_interfaces.setup_interfaces(self.CI, self.params)
       self.RI = interfaces[self.CI.CP.carFingerprint].RadarInterface(self.CI.CP, self.CI.CP_SP)
       self.CP = self.CI.CP
@@ -123,6 +124,7 @@ class Car:
       # continue onto next fingerprinting step in pandad
       self.params.put_bool("FirmwareQueryDone", True, block=True)
     else:
+      assert RI is not None
       self.CI, self.CP, self.CP_SP = CI, CI.CP, CI.CP_SP
       self.RI = RI
 
@@ -130,9 +132,6 @@ class Car:
     # mads
     set_alternative_experience(self.CP, self.CP_SP, self.params)
     set_car_specific_params(self.CP, self.CP_SP, self.params)
-
-    # Dynamic Experimental Control
-    self.dynamic_experimental_control = self.params.get_bool("DynamicExperimentalControl")
 
     openpilot_enabled_toggle = self.params.get_bool("OpenpilotEnabledToggle")
     controller_available = self.CI.CC is not None and openpilot_enabled_toggle and not self.CP.dashcamOnly
@@ -185,52 +184,92 @@ class Car:
     self.v_cruise_helper = VCruiseHelper(self.CP, self.CP_SP)
 
     self.is_metric = self.params.get_bool("IsMetric")
-    self.experimental_mode = self.params.get_bool("ExperimentalMode")
+    self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
 
     # card is driven by can recv, expected at 100Hz
     self.rk = Ratekeeper(100, print_delay_threshold=None)
-
-    # log fingerprint in sentry
-    sunnypilot_interfaces.log_fingerprint(self.CP)
 
   def _eyesight_keepalive_loop(self) -> None:
     tester_present = CanData(0x787, b'\x02\x3e\x80\x00\x00\x00\x00\x00', 2)
     while not self.eyesight_keepalive_stop.wait(0.5):
       self.can_callbacks[1]([tester_present])
 
-  def _maybe_pre_disable_subaru_eyesight(self) -> None:
-    if not self.params.get_bool("AlphaLongitudinalEnabled") or not self.params.get_bool("OpenpilotEnabledToggle"):
-      return
+  @staticmethod
+  def _subaru_eyesight_traffic_present(can_packets: list[list[CanData]]) -> bool:
+    return eyesight_traffic_present(can_packets)
+
+  def _verify_subaru_eyesight_silenced(self) -> bool:
+    evidence = observe_engine_off(self.can_callbacks[0], expect_silence=True)
+    if not evidence.qualified:
+      cloudlog.error(f"EyeSight silence observation failed: {evidence.reason}")
+    return evidence.qualified
+
+  def _check_subaru_eyesight_remains_silenced(self, can_packets: list[list[CanData]]) -> None:
+    if self.CP.openpilotLongitudinalControl and self._subaru_eyesight_traffic_present(can_packets):
+      cloudlog.error("stock EyeSight traffic resumed; Subaru alpha long unavailable, no verified stock handover")
+      self.params.put_bool("AlphaLongitudinalEnabled", False, block=True)
+      raise RuntimeError("stock EyeSight traffic resumed during Subaru alpha long")
+
+  def _maybe_disable_subaru_eyesight(self, candidate: str | None) -> bool:
+    if not self.params.get_bool("OpenpilotEnabledToggle"):
+      return False
 
     from opendbc.car import uds
     from opendbc.car.disable_ecu import disable_ecu
-    from opendbc.car.subaru.values import CAR, GLOBAL_ES_ADDR, SubaruFlags
+    from opendbc.car.subaru.values import CAR, GEN3_LONGITUDINAL_READY, GLOBAL_ES_ADDR
 
-    forced_platform = (self.params.get("CarPlatformBundle") or {}).get("platform", None)
-    is_crosstrek = forced_platform == CAR.SUBARU_CROSSTREK_2025
-    cached_raw = self.params.get("CarParamsCache")
-    if cached_raw is not None:
-      try:
-        with car.CarParams.from_bytes(cached_raw) as cached_cp:
-          is_crosstrek |= cached_cp.carFingerprint == CAR.SUBARU_CROSSTREK_2025 and bool(cached_cp.flags & SubaruFlags.LKAS_ANGLE)
-      except Exception:
-        cloudlog.exception("failed to read cached CarParams for Subaru pre-disable")
-
-    if not is_crosstrek:
-      cloudlog.warning("Subaru alpha long requested without a cached/forced Gen3 Crosstrek; disabling alpha long for this boot")
+    if not GEN3_LONGITUDINAL_READY:
+      cloudlog.warning("Subaru alpha long remains gated until the Gen3 EyeSight disable path is verified")
       self.params.put_bool("AlphaLongitudinalEnabled", False, block=True)
-      return
+      return False
 
+    if candidate != CAR.SUBARU_CROSSTREK_2025:
+      cloudlog.warning("Subaru alpha long requested on an unsupported platform; disabling alpha long for this boot")
+      self.params.put_bool("AlphaLongitudinalEnabled", False, block=True)
+      return False
+
+    # A parked engine-off observation must precede any diagnostic intervention. A zero-initialized or
+    # stale RPM value is not evidence that the engine is off; include wheel/gear/pedal/fault history.
+    guard = EngineOffObservation(time.monotonic(), expect_silence=False)
+    evidence = observe_engine_off(self.can_callbacks[0], expect_silence=False, observation=guard)
+    if not evidence.qualified:
+      cloudlog.error(f"Subaru alpha long not attempted: {evidence.reason}")
+      self.params.put_bool("AlphaLongitudinalEnabled", False, block=True)
+      return False
+
+    # Firmware queries return EyeSight to the default diagnostic session, so the
+    # knockout must happen after fingerprinting and before CarParams enables LONG.
     communication_control = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, uds.CONTROL_TYPE.DISABLE_RX_DISABLE_TX, uds.MESSAGE_TYPE.NORMAL])
-    self.eyesight_pre_disabled = disable_ecu(*self.can_callbacks, bus=2, addr=GLOBAL_ES_ADDR,
-                                             com_cont_req=communication_control, timeout=0.2, retry=3)
+    # Keep the qualified baseline's stream ages/counters. A nonblocking ISO-TP drain may legitimately
+    # contain only a subset (or no frames), and is not a new complete observation window.
+    def guarded_receive(wait_for_one=False):
+      packets = self.can_callbacks[0](wait_for_one=wait_for_one)
+      guard.update(packets, time.monotonic())
+      return packets
+
+    def guarded_send(messages):
+      # ISO-TP drains receive before each request. Crank/pedal/motion observed during the extended-session
+      # exchange must prevent the following CommunicationControl request, not merely fail a later check.
+      if guard.failure or any(key not in guard.last or time.monotonic() - guard.last[key] > 0.1 for key in guard.required):
+        raise RuntimeError("Subaru engine-off conditions changed during diagnostic exchange")
+      self.can_callbacks[1](messages)
+
+    self.eyesight_pre_disabled = disable_ecu(guarded_receive, guarded_send, bus=2, addr=GLOBAL_ES_ADDR,
+                                             com_cont_req=communication_control, timeout=0.2, retry=1)
     if self.eyesight_pre_disabled:
-      cloudlog.warning("EyeSight disabled before fingerprinting for Subaru alpha long")
       self.eyesight_keepalive_thread = threading.Thread(target=self._eyesight_keepalive_loop, daemon=True)
       self.eyesight_keepalive_thread.start()
-    else:
-      cloudlog.error("pre-engine EyeSight disable failed; disabling Subaru alpha long for this boot")
-      self.params.put_bool("AlphaLongitudinalEnabled", False, block=True)
+      if self._verify_subaru_eyesight_silenced():
+        cloudlog.warning("EyeSight silence observed after fingerprinting; crank survival remains unverified")
+        return True
+
+    # A timeout can mean the command took effect but its reply was lost. Even a positive reply followed
+    # by receive loss leaves ownership indeterminate. Do not construct stock CarParams and pretend the
+    # ECU was restored. End this parked startup; a separately verified offroad recovery is required.
+    self.eyesight_pre_disabled = False
+    self._stop_eyesight_keepalive()
+    self.params.put_bool("AlphaLongitudinalEnabled", False, block=True)
+    raise RuntimeError("Subaru EyeSight ownership indeterminate after diagnostic attempt; startup unavailable")
 
   def _stop_eyesight_keepalive(self) -> None:
     self.eyesight_keepalive_stop.set()
@@ -242,6 +281,7 @@ class Car:
 
     can_strs = messaging.drain_sock_raw(self.can_sock, wait_for_one=True)
     can_list = can_capnp_to_list(can_strs)
+    self._check_subaru_eyesight_remains_silenced(can_list)
 
     # Update carState from CAN
     CS, CS_SP = self.CI.update(can_list)
@@ -265,7 +305,7 @@ class Car:
     self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)
     if self.sm['carControl'].enabled and not self.CC_prev.enabled:
       # Use CarState w/ buttons from the step selfdrived enables on
-      self.v_cruise_helper.initialize_v_cruise(self.CS_prev, self.experimental_mode, self.dynamic_experimental_control)
+      self.v_cruise_helper.initialize_v_cruise(self.CS_prev, self.initial_cruise_speed)
 
     # TODO: mirror the carState.cruiseState struct?
     CS.vCruise = float(self.v_cruise_helper.v_cruise_kph)
@@ -299,7 +339,8 @@ class Car:
 
     if RD is not None:
       tracks_msg = messaging.new_message('radarTracks')
-      tracks_msg.valid = not any(RD.errors.to_dict().values())
+      # only CAN errors are invalid like carState, selfdrived handles the radar's own errors
+      tracks_msg.valid = not RD.errors.canError
       tracks_msg.radarTracks = RD
       self.pm.send('radarTracks', tracks_msg)
 
@@ -328,7 +369,7 @@ class Car:
     if self.sm.all_alive(['carControl']):
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
-      self.last_actuators_output, can_sends = self.CI.apply(CC, convert_carControlSP(CC_SP), now_nanos)
+      self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC
@@ -350,10 +391,9 @@ class Car:
   def params_thread(self, evt):
     while not evt.is_set():
       self.is_metric = self.params.get_bool("IsMetric")
-      self.experimental_mode = self.params.get_bool("ExperimentalMode") and self.CP.openpilotLongitudinalControl
+      self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
 
       # sunnypilot
-      self.dynamic_experimental_control = self.params.get_bool("DynamicExperimentalControl")
       self.v_cruise_helper.read_custom_set_speed_params()
 
       time.sleep(0.1)
